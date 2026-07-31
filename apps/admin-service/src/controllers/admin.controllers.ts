@@ -1390,6 +1390,12 @@ const findAdminByEmail = async (email: string) => {
   if (adminModel?.findUnique) {
     return adminModel.findUnique({
       where: { email },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        password: true,
+      },
     }) as Promise<AdminAccount | null>;
   }
 

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "buildCommand": "npx prisma generate && npx nx build product-service --configuration=production",
+  "outputDirectory": null,
+  "functions": {
+    "api/index.ts": {
+      "includeFiles": [
+        "prisma/schema.prisma",
+        "node_modules/.prisma/client/**",
+        "node_modules/@prisma/client/**",
+        "apps/E-Commerce-BG/product-service/src/assets/**"
+      ]
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/(.*)",
+      "destination": "/api"
+    }
+  ]
+}

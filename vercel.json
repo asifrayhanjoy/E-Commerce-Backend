@@ -1,7 +1,7 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
-  "buildCommand": "npx prisma generate && npx nx build product-service --configuration=production",
+  "buildCommand": "npx prisma generate --schema=prisma/schema.prisma && npx nx build product-service --configuration=production",
   "outputDirectory": "apps/E-Commerce-BG/product-service/dist",
   "rewrites": [
     {

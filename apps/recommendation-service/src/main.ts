@@ -1,3 +1,4 @@
+import "./config/env";
 import express from "express";
 import cookieParser from "cookie-parser";
 import router from "./routes/routes";

@@ -1,12 +1,19 @@
 import { spawn } from "node:child_process";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
+const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
+const workspaceRoot = path.resolve(scriptDirectory, "..");
 const nxBin = path.join(
-  process.cwd(),
+  workspaceRoot,
   "node_modules",
   ".bin",
   process.platform === "win32" ? "nx.cmd" : "nx"
 );
+const inheritedNodeOptions = process.env.NODE_OPTIONS || "";
+const nodeOptions = inheritedNodeOptions
+  .replace(/(^|\s)--inspect(?:-brk|-port)?(?:=\S+)?/g, " ")
+  .trim();
 
 const services = [
   {
@@ -47,7 +54,8 @@ const services = [
 ];
 
 const children = new Map();
-let shuttingDown = false;
+let shutdownPromise;
+let exitCode = 0;
 
 const prefixOutput = (name, chunk, writer) => {
   const lines = chunk.toString().split(/\r?\n/);
@@ -61,35 +69,76 @@ const prefixOutput = (name, chunk, writer) => {
   });
 };
 
-const shutdown = (exitCode = 0) => {
-  if (shuttingDown) {
+const signalChild = (child, signal) => {
+  if (child.exitCode !== null || child.signalCode !== null || !child.pid) {
     return;
   }
 
-  shuttingDown = true;
-
-  for (const child of children.values()) {
-    if (!child.killed) {
-      child.kill("SIGINT");
+  try {
+    if (process.platform !== "win32") {
+      process.kill(-child.pid, signal);
+    } else {
+      child.kill(signal);
+    }
+  } catch (error) {
+    if (error?.code !== "ESRCH") {
+      console.error(`[runner] Could not send ${signal} to PID ${child.pid}:`, error);
     }
   }
-
-  setTimeout(() => {
-    for (const child of children.values()) {
-      if (!child.killed) {
-        child.kill("SIGTERM");
-      }
-    }
-
-    process.exit(exitCode);
-  }, 1500);
 };
+
+const waitForExit = (child) => {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => child.once("exit", resolve));
+};
+
+const waitForChildrenOrTimeout = (activeChildren, milliseconds) =>
+  new Promise((resolve) => {
+    const timer = setTimeout(resolve, milliseconds);
+    Promise.all(activeChildren.map(waitForExit)).then(() => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+
+const shutdown = (requestedExitCode = 0) => {
+  if (shutdownPromise) {
+    return shutdownPromise;
+  }
+
+  shutdownPromise = (async () => {
+    exitCode = Math.max(exitCode, requestedExitCode);
+    const activeChildren = Array.from(children.values());
+    activeChildren.forEach((child) => signalChild(child, "SIGINT"));
+    await waitForChildrenOrTimeout(activeChildren, 4000);
+
+    activeChildren.forEach((child) => signalChild(child, "SIGTERM"));
+    await waitForChildrenOrTimeout(activeChildren, 1500);
+
+    activeChildren.forEach((child) => signalChild(child, "SIGKILL"));
+    process.exitCode = exitCode;
+  })();
+
+  return shutdownPromise;
+};
+
+process.on("SIGINT", () => void shutdown(0));
+process.on("SIGTERM", () => void shutdown(0));
+
+console.log(`[runner] Starting ${services.length} backend services from ${workspaceRoot}`);
 
 for (const service of services) {
   const child = spawn(nxBin, service.args, {
-    cwd: process.cwd(),
+    cwd: workspaceRoot,
+    detached: process.platform !== "win32",
     env: {
       ...process.env,
+      BACKEND_WORKSPACE_ROOT: workspaceRoot,
+      NX_DAEMON: "false",
+      NX_SKIP_NX_CACHE: "true",
+      NODE_OPTIONS: nodeOptions,
       PORT: service.port,
       FORCE_COLOR: "1",
     },
@@ -97,6 +146,7 @@ for (const service of services) {
   });
 
   children.set(service.name, child);
+  console.log(`[runner] Launching ${service.name}...`);
 
   child.stdout.on("data", (chunk) =>
     prefixOutput(service.name, chunk, process.stdout.write.bind(process.stdout))
@@ -105,16 +155,37 @@ for (const service of services) {
     prefixOutput(service.name, chunk, process.stderr.write.bind(process.stderr))
   );
 
+  child.on("spawn", () => {
+    console.log(`[runner] ${service.name} started (PID ${child.pid})`);
+    if (shutdownPromise) {
+      signalChild(child, "SIGINT");
+    }
+  });
+
+  child.on("error", (error) => {
+    children.delete(service.name);
+    exitCode = 1;
+    console.error(`[${service.name}] failed to start: ${error.message}`);
+    if (children.size === 0) {
+      process.exitCode = exitCode;
+    }
+  });
+
   child.on("exit", (code, signal) => {
     children.delete(service.name);
+    if (code !== 0) {
+      exitCode = Math.max(exitCode, code || 1);
+      if (!shutdownPromise) {
+        console.error(
+          `[${service.name}] exited with ${signal || `code ${code}`}. Other backends will keep running.`
+        );
+      }
+    } else {
+      console.log(`[runner] ${service.name} stopped.`);
+    }
 
-    if (!shuttingDown && code !== 0) {
-      console.error(
-        `[${service.name}] exited with ${signal || `code ${code}`}. Other backends will keep running.`
-      );
+    if (children.size === 0 && !shutdownPromise) {
+      process.exitCode = exitCode;
     }
   });
 }
-
-process.on("SIGINT", () => shutdown(0));
-process.on("SIGTERM", () => shutdown(0));

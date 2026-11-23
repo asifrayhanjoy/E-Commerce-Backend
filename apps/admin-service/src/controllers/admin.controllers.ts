@@ -1,8 +1,6 @@
 import type { NextFunction, Request, Response } from "express";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
-import dotenv from "dotenv";
-import path from "path";
 import { PrismaClient } from "@prisma/client";
 
 type AdminLoginBody = {
@@ -145,17 +143,6 @@ type RawSellerRecord = {
   } | null;
   avatar?: Array<{ url?: string } | string>;
 };
-
-[
-  path.resolve(process.cwd(), ".env"),
-  path.resolve(process.cwd(), "apps/admin-service/.env"),
-  path.resolve(process.cwd(), "apps/E-Commerce-BG/.env"),
-  path.resolve(__dirname, "../../../../.env"),
-  path.resolve(__dirname, "../../../E-Commerce-BG/.env"),
-  path.resolve(__dirname, "../../.env"),
-].forEach((envPath) => {
-  dotenv.config({ path: envPath });
-});
 
 const prisma = new PrismaClient();
 const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;

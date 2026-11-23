@@ -1,7 +1,5 @@
-import dotenv from "dotenv";
 import path from "path";
-dotenv.config({ path: path.resolve(process.cwd(), ".env") });
-dotenv.config({ path: path.resolve(process.cwd(), "apps/E-Commerce-BG/.env") });
+import "./config/env";
 import express from "express";
 import cors from "cors";
 
@@ -55,6 +53,41 @@ const limiter = rateLimit({
 });
 
 app.use(limiter);
+
+const paymentIpLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 60,
+  message: {
+    success: false,
+    code: "PAYMENT_RATE_LIMITED",
+    message: "Too many payment requests. Please try again later.",
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => ipKeyGenerator(req.ip || "127.0.0.1"),
+});
+
+app.use(
+  [
+    "/api/payments",
+    "/api/v1/payments",
+    "/api/seller/payout-settings",
+    "/api/seller/payout-methods",
+    "/api/seller/payout-requests",
+    "/api/v1/seller/payout-settings",
+    "/api/v1/seller/payout-methods",
+    "/api/v1/seller/payout-requests",
+    "/api/admin/payments",
+    "/api/admin/payout-requests",
+    "/api/admin/payment-settings",
+    "/api/v1/admin/payments/overview",
+    "/api/v1/admin/payments/attempts",
+    "/api/v1/admin/payments/audit-logs",
+    "/api/v1/admin/payout-requests",
+    "/api/v1/admin/payment-settings",
+  ],
+  paymentIpLimiter
+);
 
 app.get('/gateway-health', (_req, res) => {
   res.send({ message: 'Welcome to E-Commerce-BG API Gateway!' });
@@ -144,16 +177,53 @@ app.use(
   })
 );
 
+app.use(
+  ["/api/payments", "/api/seller", "/api/admin/orders", "/api/admin/payments", "/api/admin/payout-requests", "/api/admin/payment-settings"],
+  proxy(orderServiceUrl, {
+    proxyReqPathResolver: (req) => req.originalUrl,
+    proxyErrorHandler: (err, res, next) => {
+      console.error("Order service proxy error:", err);
+      if (res.headersSent) return next(err);
+      return res.status(502).json({ status: "error", message: "Order service is unavailable" });
+    },
+  })
+);
+
+app.use(
+  [
+    "/api/v1/payments",
+    "/api/v1/seller/payout-settings",
+    "/api/v1/seller/payout-methods",
+    "/api/v1/seller/payout-requests",
+    "/api/v1/seller/earnings-summary",
+    "/api/v1/admin/payments/overview",
+    "/api/v1/admin/payments/attempts",
+    "/api/v1/admin/payments/audit-logs",
+    "/api/v1/admin/payout-requests",
+    "/api/v1/admin/payment-settings",
+  ],
+  proxy(orderServiceUrl, {
+    proxyReqPathResolver: (req) =>
+      req.originalUrl.replace(/^\/api\/v1(?=\/)/, "/api"),
+    proxyErrorHandler: (err, res, next) => {
+      console.error("Order service proxy error:", err);
+      if (res.headersSent) return next(err);
+      return res.status(502).json({ status: "error", message: "Order service is unavailable" });
+    },
+  })
+);
+
 app.use(express.json({ limit: "100mb" }))
 app.use(cookieParser())
-app.get("/api/v1/admin/dashboard", getAdminDashboard);
-app.get("/api/v1/admin/notifications", getAdminNotificationList);
-app.post("/api/v1/admin/notifications", createAdminNotification);
-app.get("/api/v1/admin/payments", getAdminPayments);
-app.get("/api/v1/admin/customization", getAdminCustomization);
-app.patch("/api/v1/admin/customization", updateAdminCustomization);
-app.get("/api/v1/admin/sellers", getAdminSellers);
-app.get("/api/v1/admin/sellers/:sellerId", getAdminSeller);
+app.get("/api/v1/admin/dashboard", isAdminAuthenticated, getAdminDashboard);
+app.get("/api/v1/admin/notifications", isAdminAuthenticated, getAdminNotificationList);
+app.post("/api/v1/admin/notifications", isAdminAuthenticated, createAdminNotification);
+app.get("/api/v1/admin/payments", isAdminAuthenticated, getAdminPayments);
+app.get("/api/v1/admin/customization", isAdminAuthenticated, getAdminCustomization);
+app.patch("/api/v1/admin/customization", isAdminAuthenticated, updateAdminCustomization);
+app.get("/api/v1/site/customization", getAdminCustomization);
+app.get("/api/v1/admin/sellers", isAdminAuthenticated, getAdminSellers);
+app.get("/api/v1/admin/sellers/:sellerId", isAdminAuthenticated, getAdminSeller);
 app.get("/api/v1/admin/loggers", isAdminAuthenticated, getActivityLogs);
 app.post("/api/v1/admin/loggers", isAdminAuthenticated, createActivityLogEntry);
 app.get("/api/v1/admin/loggers/:logId", isAdminAuthenticated, getActivityLog);

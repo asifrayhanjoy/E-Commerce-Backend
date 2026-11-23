@@ -42,11 +42,9 @@
         "continuous": true,
         "executor": "@nx/js:node",
         "defaultConfiguration": "development",
-        "dependsOn": [
-          "build"
-        ],
         "options": {
           "buildTarget": "@e-commerce-bg/logger-service:build",
+          "inspect": false,
           "runBuildTargetDependencies": false
         },
         "configurations": {

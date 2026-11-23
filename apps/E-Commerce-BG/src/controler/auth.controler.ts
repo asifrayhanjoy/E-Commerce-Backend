@@ -8,15 +8,43 @@ import { authCookieOptions, setCookie } from "../utils/cookic/set.cookic";
 import Stripe from "stripe";
 import ImageKit from "imagekit";
 
-const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!, {
-  apiVersion: "2026-06-24.dahlia",
-});
+const isPlaceholderCredential = (value: string) =>
+  /(?:demo|fake|placeholder|sandbox|example|change[-_ ]?me)/i.test(value) ||
+  /^sk_test_/i.test(value);
 
-const storefrontImagekit = new ImageKit({
-  publicKey: process.env.IMAGEKIT_PUBLIC_KEY || "",
-  privateKey: process.env.IMAGEKIT_PRIVATE_KEY || "",
-  urlEndpoint: process.env.IMAGEKIT_URL_ENDPOINT || "",
-});
+let stripeClient: Stripe | null = null;
+const getStripeClient = () => {
+  const secretKey = process.env.STRIPE_SECRET_KEY?.trim();
+  if (!secretKey || isPlaceholderCredential(secretKey)) return null;
+  stripeClient ??= new Stripe(secretKey, {
+    apiVersion: "2026-06-24.dahlia",
+  });
+  return stripeClient;
+};
+
+let storefrontImagekit: ImageKit | null = null;
+const getStorefrontImageKit = () => {
+  const publicKey = process.env.IMAGEKIT_PUBLIC_KEY?.trim();
+  const privateKey = process.env.IMAGEKIT_PRIVATE_KEY?.trim();
+  const urlEndpoint = process.env.IMAGEKIT_URL_ENDPOINT?.trim();
+  if (
+    !publicKey ||
+    !privateKey ||
+    !urlEndpoint ||
+    [publicKey, privateKey, urlEndpoint].some(
+      (value) => isPlaceholderCredential(value)
+    )
+  ) {
+    return null;
+  }
+
+  storefrontImagekit ??= new ImageKit({
+    publicKey,
+    privateKey,
+    urlEndpoint,
+  });
+  return storefrontImagekit;
+};
 
 type AdminAccount = {
   id: string;
@@ -63,6 +91,17 @@ type SiteConfigAccount = {
   coverBannerUrl?: string | null;
   createdAt?: Date | string | null;
   updatedAt?: Date | string | null;
+};
+
+type GoogleTokenInfo = {
+  aud?: string;
+  azp?: string;
+  sub?: string;
+  email?: string;
+  email_verified?: string | boolean;
+  name?: string;
+  iss?: string;
+  exp?: string;
 };
 
 const DEFAULT_ADMIN_CREDENTIALS: AdminCredential[] = [
@@ -1274,7 +1313,6 @@ const DEFAULT_SELLER_SETTINGS = {
   notifyWeb: true,
   notifyApp: true,
   customDomains: [] as string[],
-  withdrawMethod: null,
 };
 
 const getAuthenticatedSeller = (req: any) => {
@@ -1302,23 +1340,6 @@ const normalizeCustomDomains = (value: unknown) => {
   );
 };
 
-const normalizeWithdrawMethod = (value: unknown) => {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return value === null ? null : undefined;
-  }
-
-  const method = value as Record<string, unknown>;
-
-  return {
-    type: typeof method.type === "string" ? method.type.trim() : "",
-    accountName:
-      typeof method.accountName === "string" ? method.accountName.trim() : "",
-    accountNumber:
-      typeof method.accountNumber === "string" ? method.accountNumber.trim() : "",
-    bankName: typeof method.bankName === "string" ? method.bankName.trim() : "",
-  };
-};
-
 const serializeSellerSettings = (settings: any) => ({
   id: settings.id,
   sellerId: settings.sellerId,
@@ -1330,7 +1351,6 @@ const serializeSellerSettings = (settings: any) => ({
     app: settings.notifyApp,
   },
   customDomains: settings.customDomains || [],
-  withdrawMethod: settings.withdrawMethod || null,
   createdAt: settings.createdAt,
   updatedAt: settings.updatedAt,
 });
@@ -1417,13 +1437,6 @@ const getStorefrontConfig = (shop: any) => {
 const isDataImage = (value: string) =>
   /^data:image\/[a-z0-9.+-]+;base64,/i.test(value);
 
-const hasImageKitConfig = () =>
-  Boolean(
-    process.env.IMAGEKIT_PUBLIC_KEY &&
-      process.env.IMAGEKIT_PRIVATE_KEY &&
-      process.env.IMAGEKIT_URL_ENDPOINT
-  );
-
 const normalizeImageValue = (value: unknown) => {
   const image = normalizeText(value, MAX_STOREFRONT_IMAGE_LENGTH);
 
@@ -1457,17 +1470,20 @@ const resolveStorefrontImageUpload = async (
     return null;
   }
 
-  if (isDataImage(image) && hasImageKitConfig()) {
-    const response = await storefrontImagekit.upload({
-      file: image,
-      fileName: `${fileNamePrefix}-${Date.now()}.jpg`,
-      folder,
-    });
+  if (isDataImage(image)) {
+    const imageKit = getStorefrontImageKit();
+    if (imageKit) {
+      const response = await imageKit.upload({
+        file: image,
+        fileName: `${fileNamePrefix}-${Date.now()}.jpg`,
+        folder,
+      });
 
-    return {
-      url: response.url,
-      fileId: response.fileId,
-    };
+      return {
+        url: response.url,
+        fileId: response.fileId,
+      };
+    }
   }
 
   return {
@@ -1697,21 +1713,18 @@ export const loginUser = async ( req: Request, res: Response, next: NextFunction
       where: { email },
     });
 
-    console.log("Email:", email);
-    console.log("Input Password:", password);
-    console.log("User:", user);
-    console.log("DB Password:", user?.password);
-
     if (!user) {
       return next(
         new AuthError("User doesn't exists!")
       );
     }
 
-    // verify password
-    const isMatch = await bcrypt.compare(password, user.password!);
+    if (!user.password) {
+      return next(new AuthError("Invalid email or password"));
+    }
 
-    console.log("isMatch:", isMatch);
+    // verify password
+    const isMatch = await bcrypt.compare(password, user.password);
 
     if (!isMatch) {
       return next(new AuthError("Invalid email or password"));
@@ -1763,6 +1776,103 @@ export const loginUser = async ( req: Request, res: Response, next: NextFunction
   }
 };
 
+export const loginWithGoogle = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+) => {
+  try {
+    const clientId = process.env.GOOGLE_CLIENT_ID?.trim();
+    if (!clientId) {
+      return res.status(503).json({
+        message: "Google sign-in is not configured on the server.",
+      });
+    }
+    if (isPlaceholderCredential(clientId)) {
+      return res.status(503).json({
+        message: "Google sign-in is not configured on the server.",
+      });
+    }
+
+    if (!req.is("application/json")) {
+      return next(new ValidationError("Google sign-in requires a JSON request."));
+    }
+
+    const credential = req.body?.credential;
+    if (typeof credential !== "string" || !credential.trim()) {
+      return next(new ValidationError("Google credential is required."));
+    }
+
+    const tokenInfoUrl = new URL("https://oauth2.googleapis.com/tokeninfo");
+    tokenInfoUrl.searchParams.set("id_token", credential);
+    const googleResponse = await fetch(tokenInfoUrl);
+    if (!googleResponse.ok) {
+      return next(new AuthError("Invalid Google credential."));
+    }
+
+    const profile = (await googleResponse.json()) as GoogleTokenInfo;
+    const expiration = Number(profile.exp);
+    const isEmailVerified =
+      profile.email_verified === true || profile.email_verified === "true";
+    const hasValidIssuer =
+      profile.iss === "accounts.google.com" ||
+      profile.iss === "https://accounts.google.com";
+
+    if (
+      profile.aud !== clientId ||
+      (profile.azp && profile.azp !== clientId) ||
+      !profile.sub ||
+      !hasValidIssuer ||
+      !Number.isFinite(expiration) ||
+      expiration <= Math.floor(Date.now() / 1000) ||
+      !isEmailVerified
+    ) {
+      return next(new AuthError("Invalid or unverified Google account."));
+    }
+
+    const email = profile.email?.trim().toLowerCase();
+    if (!email) {
+      return next(new AuthError("Google did not provide a verified email."));
+    }
+
+    const user =
+      (await prisma.users.findUnique({ where: { email } })) ||
+      (await prisma.users.create({
+        data: {
+          name: profile.name?.trim() || email.split("@")[0],
+          email,
+        },
+      }));
+
+    const accessToken = jwt.sign(
+      { id: user.id, role: "user" },
+      process.env.ACCESS_TOKEN_SECRET as string,
+      { expiresIn: "15m" }
+    );
+    const refreshToken = jwt.sign(
+      { id: user.id, role: "user" },
+      process.env.REFRESH_TOKEN_SECRET as string,
+      { expiresIn: "7d" }
+    );
+
+    clearAuthCookie(res, "access_token");
+    clearAuthCookie(res, "refresh_token");
+    setCookie(res, "refresh_token", refreshToken);
+    setCookie(res, "access_token", accessToken);
+
+    return res.status(200).json({
+      message: "Login successful!",
+      user: {
+        id: user.id,
+        email: user.email,
+        name: user.name,
+      },
+    });
+  } catch (error) {
+    return next(error);
+  }
+};
+
 // refresh token user
 export const refreshToken = async ( req: any, res: Response, next: NextFunction ) => {
   try {
@@ -1786,7 +1896,9 @@ export const refreshToken = async ( req: any, res: Response, next: NextFunction 
 
 
     if (!refreshToken) {
-      throw new ValidationError("Unauthorized! No refresh token.");
+      return res.status(401).json({
+        message: "Unauthorized! No refresh token.",
+      });
     }
 
     const decoded = jwt.verify(
@@ -2023,9 +2135,7 @@ export const verifyUser = async ( req: Request, res: Response, next: NextFunctio
     await verifyOtp(email, otp);
 
     // Hash the password
-    console.log("Verify-OTP Input Password:", password);
     const hashedPassword = await bcrypt.hash(password, 10);
-    console.log("Verify-OTP Hashed Password:", hashedPassword);
 
     // Create user in MongoDB
     await prisma.users.create({
@@ -2287,6 +2397,14 @@ export const createStripeConnectLink = async ( req: Request, res: Response, next
     }
 
 
+
+const stripe = getStripeClient();
+if (!stripe) {
+  return res.status(503).json({
+    success: false,
+    message: "Stripe Connect is not configured in this environment.",
+  });
+}
 
 const account = await stripe.accounts.create({
     capabilities: {
@@ -2957,6 +3075,13 @@ export const getSellerSettings = async ( req: any, res: Response, next: NextFunc
 export const updateSellerSettings = async ( req: any, res: Response, next: NextFunction ) => {
   try {
     const seller = getAuthenticatedSeller(req);
+    if (req.body && Object.prototype.hasOwnProperty.call(req.body, "withdrawMethod")) {
+      return next(
+        new ValidationError(
+          "Use the masked seller payout destination endpoints to manage payouts."
+        )
+      );
+    }
     const shopId = seller.shop?.id || seller.shopId || null;
     const updateData: any = {
       shopId,
@@ -2996,12 +3121,6 @@ export const updateSellerSettings = async ( req: any, res: Response, next: NextF
 
     if (customDomains) {
       updateData.customDomains = customDomains;
-    }
-
-    const withdrawMethod = normalizeWithdrawMethod(req.body?.withdrawMethod);
-
-    if (withdrawMethod !== undefined) {
-      updateData.withdrawMethod = withdrawMethod;
     }
 
     const settings = await prisma.seller_settings.upsert({

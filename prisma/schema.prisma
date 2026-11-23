@@ -128,8 +128,63 @@ model seller_settings {
   notifyApp               Boolean  @default(true)
   customDomains           String[]
   withdrawMethod          Json?
+  stripeAccountId         String?
+  bkashAccount            Json?
+  nagadAccount            Json?
+  bankAccount             Json?
   createdAt               DateTime @default(now())
   updatedAt               DateTime @updatedAt
+}
+
+model seller_payout_accounts {
+  id            String   @id @default(auto()) @map("_id") @db.ObjectId
+  sellerId      String   @unique @db.ObjectId
+  shopId        String?  @db.ObjectId
+  stripeAccountId String?
+  bkashAccount  Json?
+  nagadAccount  Json?
+  bankAccount   Json?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+}
+
+model seller_payout_methods {
+  id                     String      @id @default(auto()) @map("_id") @db.ObjectId
+  sellerId               String      @db.ObjectId
+  shopId                 String?     @db.ObjectId
+  method                 PayoutMethod
+  label                  String?
+  maskedPaymentIdentifier String?
+  providerAccountId      String?
+  bankName               String?
+  accountHolderName      String?
+  isDefault              Boolean     @default(false)
+  createdAt              DateTime    @default(now())
+  updatedAt              DateTime    @updatedAt
+
+  @@index([sellerId])
+  @@index([shopId])
+  @@index([method])
+}
+
+model payout_requests {
+  id                   String            @id @default(auto()) @map("_id") @db.ObjectId
+  sellerId             String            @db.ObjectId
+  shopId               String            @db.ObjectId
+  amount               Float
+  currency             String
+  method               PayoutMethod
+  accountSnapshot      Json
+  status               PayoutStatus      @default(PENDING)
+  adminNote            String?
+  transactionReference String?
+  processedAt          DateTime?
+  createdAt            DateTime          @default(now())
+  updatedAt            DateTime          @updatedAt
+
+  @@index([sellerId])
+  @@index([shopId])
+  @@index([status])
 }
 
 model activity_logs {
@@ -164,6 +219,17 @@ model site_config {
   subCategories Json
   logoUrl       String?
   bannerUrl     String?
+  stripeEnabled Boolean @default(true)
+  bkashEnabled  Boolean @default(true)
+  nagadEnabled  Boolean @default(true)
+  bankTransferEnabled Boolean @default(true)
+  paymentDemoLock Boolean @default(true)
+  apiMode       String @default("Sandbox")
+  usdToBdtRate  Float @default(110)
+  platformCommissionPercentage Float @default(10)
+  officialBkashNumber String?
+  officialNagadNumber String?
+  companyBankDetails Json?
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
 }
@@ -197,15 +263,77 @@ model orders {
   shopId            String   @db.ObjectId
   shop              shops    @relation(fields: [shopId], references: [id])
   cart              Json
+  subtotalAmount    Float    @default(0)
+  discountAmount    Float    @default(0)
+  platformFeeAmount Float    @default(0)
+  sellerNetAmount   Float    @default(0)
   totalAmount       Float
   coupon            Json?
   paymentIntentId   String?
   paymentSessionId  String?
-  paymentStatus     String   @default("Paid")
+  paymentMethod     PaymentMethod @default(STRIPE_CARD)
+  paymentStatus     PaymentStatus @default(INITIATED)
+  currency          String   @default("USD")
+  maskedPaymentIdentifier String?
+  gatewayReferenceId String?
+  gatewayTransactionId String?
+  paymentProofUrl   String?
+  senderAccountNumber String?
+  senderBankName    String?
+  bankReferenceNumber String?
+  verifiedByAdminId String?  @db.ObjectId
+  verifiedAt        DateTime?
   deliveryStatus    String   @default("Ordered")
   shippingAddressId String?  @db.ObjectId
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
+}
+
+model payment_audit_logs {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId    String?  @db.ObjectId
+  orderId   String?  @db.ObjectId
+  checkoutSessionId String?
+  gateway   String
+  paymentMethod PaymentMethod?
+  currency  String?
+  totalAmount Float?
+  maskedPaymentIdentifier String?
+  action    String
+  ipAddress String?
+  status    String
+  reason    String?
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+  @@index([orderId])
+  @@index([checkoutSessionId])
+  @@index([gateway])
+  @@index([status])
+  @@index([createdAt])
+}
+
+model customer_payment_methods {
+  id                     String        @id @default(auto()) @map("_id") @db.ObjectId
+  userId                 String        @db.ObjectId
+  method                 PaymentMethod
+  brand                  String?
+  label                  String?
+  maskedPaymentIdentifier String
+  demoOnly               Boolean       @default(true)
+  createdAt              DateTime      @default(now())
+  updatedAt              DateTime      @updatedAt
+
+  @@index([userId])
+}
+
+model processed_webhook_events {
+  id          String   @id @default(auto()) @map("_id") @db.ObjectId
+  eventId     String   @unique
+  gateway     String
+  processedAt DateTime @default(now())
+
+  @@index([gateway])
 }
 
 enum productStatus {
@@ -247,6 +375,42 @@ model products {
   shopId                String        @db.ObjectId
   Shop                  shops         @relation(fields: [shopId], references: [id])
   conversations         conversations[] @relation("ProductConversations")
+}
+
+enum PaymentMethod {
+  STRIPE_CARD
+  // Retained for existing orders and older checkout integrations.
+  STRIPE
+  BKASH
+  NAGAD
+  BANK_TRANSFER
+}
+
+enum PaymentStatus {
+  INITIATED
+  DEMO_BLOCKED
+  PENDING_VERIFICATION
+  PAID
+  FAILED
+  // Legacy values retained until existing order records and workflows are normalized.
+  PENDING
+  UNDER_REVIEW
+  REFUNDED
+  Paid
+}
+
+enum PayoutMethod {
+  STRIPE
+  BKASH
+  NAGAD
+  BANK_TRANSFER
+}
+
+enum PayoutStatus {
+  PENDING
+  APPROVED
+  PAID
+  REJECTED
 }
 
 enum chatSenderRole {

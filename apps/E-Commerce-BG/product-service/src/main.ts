@@ -1,3 +1,4 @@
+import "./config/env";
 import "./job/product-crone-job";
 import app from "./app";
 

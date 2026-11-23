@@ -1,8 +1,8 @@
 import cors from "cors";
 import cookieParser from "cookie-parser";
-import dotenv from "dotenv";
 import express from "express";
 import * as path from "path";
+import "./config/env";
 import morgan from "morgan";
 import {
   errorMiddleware,
@@ -11,13 +11,6 @@ import {
 import { getHomeProducts } from "./controller/product.controller";
 import productRouter from "./routes/product.route";
 import { activityLoggerMiddleware } from "../../src/utils/activityLogger";
-
-dotenv.config({ path: path.resolve(__dirname, "../../../..", ".env") });
-dotenv.config({ path: path.resolve(__dirname, "../..", ".env") });
-dotenv.config({
-  path: path.resolve(__dirname, "..", ".env"),
-  override: true,
-});
 
 const app = express();
 const corsOrigins = [

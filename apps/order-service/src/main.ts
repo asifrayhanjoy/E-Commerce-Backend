@@ -8,6 +8,7 @@ import {
 } from "./middleware/error.middleware";
 import router from './routes/order.route';
 import { createOrder } from './controllers/order.controller';
+import { stripeWebhook } from './controllers/payment.controller';
 import { activityLoggerMiddleware } from "../../E-Commerce-BG/src/utils/activityLogger";
 
 
@@ -34,6 +35,16 @@ app.post("/api/create-order", express.raw({ type: "application/json" }),(req, re
     next();
   },
   createOrder
+);
+
+app.post(
+  "/api/payments/stripe/webhook",
+  express.raw({ type: "application/json" }),
+  (req, _res, next) => {
+    (req as any).rawBody = req.body;
+    next();
+  },
+  stripeWebhook
 );
 
 app.use(express.json());

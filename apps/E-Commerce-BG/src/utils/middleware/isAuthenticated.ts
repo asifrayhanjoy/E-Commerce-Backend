@@ -131,4 +131,57 @@ const isAuthenticated = async ( req: any, res: Response, next: NextFunction ) =>
   }
 };
 
+export const isUserSession = async (
+  req: any,
+  res: Response,
+  next: NextFunction
+) => {
+  const accessToken =
+    req.cookies?.access_token ||
+    req.headers.authorization?.replace(/^Bearer\s+/i, "");
+  const refreshToken =
+    req.cookies?.refresh_token || req.cookies?.["refresh-token"];
+
+  if (!accessToken) {
+    if (refreshToken) {
+      return res.status(401).json({ message: "Access token is missing." });
+    }
+    return res.status(200).json({ success: true, user: null });
+  }
+
+  let decoded: { id: string; role: "user" | "seller" };
+  try {
+    decoded = jwt.verify(
+      accessToken,
+      process.env.ACCESS_TOKEN_SECRET!
+    ) as { id: string; role: "user" | "seller" };
+  } catch {
+    if (refreshToken) {
+      return res.status(401).json({ message: "Access token expired or invalid." });
+    }
+    return res.status(200).json({ success: true, user: null });
+  }
+
+  if (decoded.role !== "user" || !decoded.id) {
+    return res.status(200).json({ success: true, user: null });
+  }
+
+  try {
+    const user = await prisma.users.findUnique({
+      where: { id: decoded.id },
+      include: { avatar: true },
+    });
+
+    if (!user) {
+      return res.status(200).json({ success: true, user: null });
+    }
+
+    req.user = user;
+    req.role = "user";
+    return next();
+  } catch (error) {
+    return next(error);
+  }
+};
+
 export default isAuthenticated;

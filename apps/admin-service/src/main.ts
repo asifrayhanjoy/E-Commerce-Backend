@@ -1,13 +1,8 @@
-import dotenv from 'dotenv';
-import path from 'path';
+import "./config/env";
 import express from 'express';
 import type { ErrorRequestHandler } from 'express';
 import cookieParser from 'cookie-parser';
 import cors from 'cors';
-
-dotenv.config({ path: path.resolve(process.cwd(), '.env') });
-dotenv.config({ path: path.resolve(process.cwd(), 'apps/admin-service/.env') });
-dotenv.config({ path: path.resolve(process.cwd(), 'apps/E-Commerce-BG/.env') });
 
 const router = require('./routers/admin.router').default;
 const { getAdminDashboard } = require('./controllers/admin.controllers');

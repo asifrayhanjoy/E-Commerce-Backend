@@ -1,7 +1,12 @@
 import { Request, NextFunction, Response } from "express";
-import { Redis } from "@upstash/redis";
 import { PrismaClient } from "@prisma/client";
 import { sendEmail } from "../utils/sendEmail";
+import {
+  isDemoCredentialValue,
+  isDemoPaymentLockEnabled,
+  paymentRedis,
+  writePaymentAudit,
+} from "../utils/paymentSecurity";
 // Local ValidationError to avoid missing identifier when a shared error class isn't available.
 class ValidationError extends Error {
   status: number;
@@ -19,21 +24,19 @@ const prisma = new PrismaClient();
 let stripeClient: Stripe | null = null;
 
 const getStripeClient = () => {
-  if (!process.env.STRIPE_SECRET_KEY) {
-    throw new ValidationError("Stripe secret key is not configured.");
+  const secretKey = process.env.STRIPE_SECRET_KEY?.trim();
+  if (!secretKey || isDemoCredentialValue(secretKey)) {
+    throw new ValidationError("Stripe is not configured with live credentials.");
   }
 
-  stripeClient ??= new Stripe(process.env.STRIPE_SECRET_KEY, {
+  stripeClient ??= new Stripe(secretKey, {
     apiVersion: "2026-06-24.dahlia",
   });
 
   return stripeClient;
 };
 
-const redisClient = new Redis({
-  url: process.env.UPSTASH_REDIS_REST_URL!,
-  token: process.env.UPSTASH_REDIS_REST_TOKEN!,
-});
+const redisClient = paymentRedis;
 
 const DELIVERY_STATUSES = [
   "Ordered",
@@ -197,25 +200,27 @@ const formatAdminOrderDate = (value: Date | string) => {
   ].join("/");
 };
 
-const formatAdminPaymentCurrency = (value: number) =>
-  `$${Number(value || 0).toFixed(2)}`;
+const formatAdminPaymentCurrency = (value: number, currency = "USD") =>
+  `${currency === "BDT" ? "BDT " : "$"}${Number(value || 0).toFixed(2)}`;
 
 const mapOrderToAdminPayment = (order: any) => {
   const totalAmount = getOrderPaymentTotal(order);
   const adminFee = toMoneyAmount(totalAmount * ADMIN_FEE_RATE);
   const sellerEarnings = toMoneyAmount(totalAmount * SELLER_EARNING_RATE);
+  const currency = order.currency === "BDT" ? "BDT" : "USD";
 
   return {
     id: order.id,
     orderId: formatAdminOrderId(order.id),
     shop: order.shop?.name || "Unknown shop",
     buyer: order.user?.name || order.user?.email || "Unknown buyer",
-    adminFee: formatAdminPaymentCurrency(adminFee),
+    adminFee: formatAdminPaymentCurrency(adminFee, currency),
     adminFeeValue: adminFee,
-    sellerEarnings: formatAdminPaymentCurrency(sellerEarnings),
+    sellerEarnings: formatAdminPaymentCurrency(sellerEarnings, currency),
     sellerEarningsValue: sellerEarnings,
-    total: formatAdminPaymentCurrency(totalAmount),
+    total: formatAdminPaymentCurrency(totalAmount, currency),
     totalValue: toMoneyAmount(totalAmount),
+    currency,
     paymentStatus: order.paymentStatus || "Pending",
     date: formatAdminOrderDate(order.createdAt),
     createdAt: order.createdAt,
@@ -302,23 +307,42 @@ const paginateAdminPayments = <T,>(items: T[], page: number, limit: number) => {
 const getAdminPaymentSummary = (
   payments: ReturnType<typeof mapOrderToAdminPayment>[]
 ) => {
-  const totalRevenue = payments.reduce(
-    (sum, payment) => sum + payment.totalValue,
-    0
-  );
-  const totalAdminFees = payments.reduce(
-    (sum, payment) => sum + payment.adminFeeValue,
-    0
-  );
-  const totalSellerEarnings = payments.reduce(
-    (sum, payment) => sum + payment.sellerEarningsValue,
-    0
-  );
+  const totalsByCurrency = payments.reduce<
+    Record<string, { revenue: number; adminFees: number; sellerEarnings: number }>
+  >((totals, payment) => {
+    const currencyTotals = (totals[payment.currency] ||= {
+      revenue: 0,
+      adminFees: 0,
+      sellerEarnings: 0,
+    });
+    currencyTotals.revenue += payment.totalValue;
+    currencyTotals.adminFees += payment.adminFeeValue;
+    currencyTotals.sellerEarnings += payment.sellerEarningsValue;
+    return totals;
+  }, {});
+  const usdTotals = totalsByCurrency.USD || {
+    revenue: 0,
+    adminFees: 0,
+    sellerEarnings: 0,
+  };
 
   return {
-    totalRevenue: formatAdminPaymentCurrency(totalRevenue),
-    totalAdminFees: formatAdminPaymentCurrency(totalAdminFees),
-    totalSellerEarnings: formatAdminPaymentCurrency(totalSellerEarnings),
+    totalsByCurrency: Object.fromEntries(
+      Object.entries(totalsByCurrency).map(([currency, totals]) => [
+        currency,
+        {
+          totalRevenue: formatAdminPaymentCurrency(totals.revenue, currency),
+          totalAdminFees: formatAdminPaymentCurrency(totals.adminFees, currency),
+          totalSellerEarnings: formatAdminPaymentCurrency(
+            totals.sellerEarnings,
+            currency
+          ),
+        },
+      ])
+    ),
+    totalRevenue: formatAdminPaymentCurrency(usdTotals.revenue),
+    totalAdminFees: formatAdminPaymentCurrency(usdTotals.adminFees),
+    totalSellerEarnings: formatAdminPaymentCurrency(usdTotals.sellerEarnings),
   };
 };
 
@@ -334,243 +358,51 @@ const parseStoredSession = <T>(value: unknown): T => {
   throw new ValidationError("Invalid payment session data.");
 };
 
-const isStripeTransferCapabilityError = (error: unknown) =>
-  typeof error === "object" &&
-  error !== null &&
-  "code" in error &&
-  (error as { code?: string }).code === "insufficient_capabilities_for_transfer";
-
-const createPlatformPaymentIntent = ( stripe: Stripe, params: {
-    amount: number;
-    sessionId: string;
-    userId: string;
-    sellerStripeAccountId?: string;
-    transferSkippedReason: string;
-  }
-) => stripe.paymentIntents.create({
-    amount: params.amount,
-    currency: "usd",
-    payment_method_types: ["card"],
-    metadata: {
-      sessionId: params.sessionId,
-      userId: params.userId,
-      sellerStripeAccountId: params.sellerStripeAccountId || "",
-      transferSkippedReason: params.transferSkippedReason,
-    },
+export const createPaymentIntent = async (req: any, res: Response) => {
+  await writePaymentAudit({
+    userId: req.user?.id,
+    gateway: "STRIPE_CARD",
+    paymentMethod: "STRIPE_CARD",
+    action: "LEGACY_PAYMENT_INTENT_BLOCKED",
+    ipAddress: req.ip,
+    status: "BLOCKED",
+    reason: "untrusted_amount_legacy_payment_flow_disabled",
+    endpoint: req.originalUrl,
   });
-
-// create payment intent
-export const createPaymentIntent = async ( req: any, res: Response, next: NextFunction ) => {
-  const { amount, sellerStripeAccountId, sessionId } = req.body;
-
-  const customerAmount = Math.round(Number(amount || 0) * 100);
-  const platformFee = Math.floor(customerAmount * 0.1);
-  const userId = req.user.id;
-  let transferMode: "connected" | "platform" = "connected";
-  let warning: string | undefined;
-
-  if (!sessionId) {
-    return next(new ValidationError("Payment session ID is required."));
-  }
-
-  if (!Number.isFinite(customerAmount) || customerAmount < 1) {
-    return next(new ValidationError("Payment amount is invalid."));
-  }
-
-  try {
-    const stripe = getStripeClient();
-    let paymentIntent: Stripe.PaymentIntent;
-
-    if (!sellerStripeAccountId) {
-      transferMode = "platform";
-      warning = "Seller Stripe account is missing; payment will be collected on the platform account.";
-      paymentIntent = await createPlatformPaymentIntent(stripe, {
-        amount: customerAmount,
-        sessionId,
-        userId,
-        transferSkippedReason: "seller_stripe_account_missing",
-      });
-    } else {
-      try {
-        paymentIntent = await stripe.paymentIntents.create({
-          amount: customerAmount,
-          currency: "usd",
-          payment_method_types: ["card"],
-          application_fee_amount: platformFee,
-          transfer_data: {
-            destination: sellerStripeAccountId,
-          },
-          metadata: {
-            sessionId,
-            userId,
-            sellerStripeAccountId,
-          },
-        });
-      } catch (error) {
-        if (!isStripeTransferCapabilityError(error)) {
-          throw error;
-        }
-
-        transferMode = "platform";
-        warning =
-          "Seller Stripe account is not ready for transfers; payment will be collected on the platform account.";
-        paymentIntent = await createPlatformPaymentIntent(stripe, {
-          amount: customerAmount,
-          sessionId,
-          userId,
-          sellerStripeAccountId,
-          transferSkippedReason: "seller_transfers_capability_inactive",
-        });
-      }
-    }
-
-    return res.send({
-      clientSecret: paymentIntent.client_secret,
-      transferMode,
-      warning,
-    });
-  } catch (error) {
-    return next(error);
-  }
+  return res.status(403).json({
+    success: false,
+    demoLocked: true,
+    status: "DEMO_PAYMENT_BLOCKED",
+    code: "DEMO_MODE_FINAL_CHARGE_LOCKED",
+    gateway: "STRIPE_CARD",
+    message: "Use the server-prepared checkout flow. No charge was made.",
+  });
 };
 
-// create payment session
-export const createPaymentSession = async ( req: any, res: Response, next: NextFunction ) => {
-  try {
-    const { cart, selectedAddressId, coupon } = req.body;
-    const userId = req.user.id;
-
-    if (!cart || !Array.isArray(cart) || cart.length === 0) {
-      return next(new ValidationError("Cart is empty or invalid."));
-    }
-
-    const normalizedCart = JSON.stringify(
-      cart
-        .map((item: any) => ({
-          id: item.id,
-          quantity: item.quantity,
-          sale_price: item.sale_price,
-          shopId: item.shopId,
-          selectedOptions: item.selectedOptions || {},
-        }))
-        .sort((a, b) => a.id.localeCompare(b.id))
-    );
-
-    const keys = await redisClient.keys("payment-session:*");
-
-    for (const key of keys) {
-      const data = await redisClient.get<unknown>(key);
-
-      if (data) {
-        const session = parseStoredSession<any>(data);
-
-        if (session.userId === userId) {
-          const existingCart = JSON.stringify(
-            session.cart
-              .map((item: any) => ({
-                id: item.id,
-                quantity: item.quantity,
-                sale_price: item.sale_price,
-                shopId: item.shopId,
-                selectedOptions: item.selectedOptions || {},
-              }))
-              .sort((a: any, b: any) => a.id.localeCompare(b.id))
-          );
-
-          if (existingCart === normalizedCart) {
-            return res.status(200).json({
-              sessionId: key.split(":")[1],
-            });
-          } else {
-            await redisClient.del(key);
-          }
-        }
-      }
-    }
-    // fetch sellers and their stripe accounts
-const uniqueShopIds = [...new Set(cart.map((item: any) => item.shopId))];
-
-const shops = await prisma.shops.findMany({
-  where: {
-    id: { in: uniqueShopIds },
-  },
-  select: {
-    id: true,
-    sellerId: true,
-    sellers: {
-      select: {
-        stripeId: true,
-      },
-    },
-  },
-});
-const sellerData = shops.map((shop) => ({
-  shopId: shop.id,
-  sellerId: shop.sellerId,
-  stripeAccountId: shop?.sellers?.stripeId,
-}));
-
-// calculate total
-const totalAmount = cart.reduce((total: number, item: any) => {
-  return total + item.quantity * item.sale_price;
-}, 0);
-
-// create session payload
-const sessionId = crypto.randomUUID();
-
-const sessionData = {
-  userId,
-  cart,
-  sellers: sellerData,
-  totalAmount,
-  shippingAddressId: selectedAddressId || null,
-  coupon: coupon || null,
-};
-
-await redisClient.set(
-  "payment-session:" + sessionId,
-  sessionData,
-  { ex: 600 } // 10 minutes
-);
-
-return res.status(201).json({
-  sessionId,
-});
-  } catch (error) {
-    return next(error);
-  }
+export const createPaymentSession = async (req: any, res: Response) => {
+  await writePaymentAudit({
+    userId: req.user?.id,
+    gateway: "CHECKOUT",
+    action: "LEGACY_CHECKOUT_SESSION_BLOCKED",
+    ipAddress: req.ip,
+    status: "BLOCKED",
+    reason: "client_price_legacy_checkout_disabled",
+    endpoint: req.originalUrl,
+  });
+  return res.status(410).json({
+    success: false,
+    code: "LEGACY_CHECKOUT_ROUTE_RETIRED",
+    message: "Use POST /api/payments/prepare-checkout.",
+  });
 };
 
 // verifying payment session
-export const verifyingPaymentSession = async ( req: Request, res: Response, next: NextFunction ) => {
-  try {
-    const sessionId = req.query.sessionId as string;
-
-    if (!sessionId) {
-      return res.status(400).json({ error: "Session ID is required." });
-    }
-
-    // Fetch session from Redis
-    const sessionKey = `payment-session:${sessionId}`;
-    const sessionData = await redisClient.get<unknown>(sessionKey);
-
-    if (!sessionData) {
-      return res
-        .status(404)
-        .json({ error: "Session not found or expired." });
-    }
-
-    // Parse and return session
-    const session = parseStoredSession(sessionData);
-
-    return res.status(200).json({
-      success: true,
-      session,
-    });
-  } catch (error) {
-    return next(error);
-  }
-};
+export const verifyingPaymentSession = async (_req: Request, res: Response) =>
+  res.status(410).json({
+    success: false,
+    code: "LEGACY_CHECKOUT_ROUTE_RETIRED",
+    message: "Use the checkout session returned by POST /api/payments/prepare-checkout.",
+  });
 
 // create order
 type OrderCartItem = {
@@ -770,11 +602,43 @@ export const createOrder = async (req: Request, res: Response, next: NextFunctio
       return res.status(400).send("Missing payment metadata");
     }
 
+    const processedEvent = await (prisma as any).processed_webhook_events.findUnique({
+      where: { eventId: event.id },
+    });
+    if (processedEvent) {
+      return res.status(200).json({ received: true });
+    }
+
+    const paymentConfig = await (prisma as any).site_config.findFirst({
+      select: { paymentDemoLock: true },
+    });
+    if (isDemoPaymentLockEnabled(paymentConfig?.paymentDemoLock !== false)) {
+      await writePaymentAudit({
+        userId,
+        checkoutSessionId: sessionId,
+        gateway: "STRIPE_CARD",
+        paymentMethod: "STRIPE_CARD",
+        currency: "USD",
+        totalAmount: Number(paymentIntent.amount_received || paymentIntent.amount) / 100,
+        action: "STRIPE_WEBHOOK_IGNORED",
+        ipAddress: req.ip,
+        status: "BLOCKED",
+        reason: "demo_mode_prevents_paid_order_creation",
+        endpoint: req.originalUrl,
+      });
+      await (prisma as any).processed_webhook_events.create({
+        data: { eventId: event.id, gateway: "STRIPE" },
+      });
+      return res.status(200).json({ received: true, demoLocked: true });
+    }
+
     const sessionKey = `payment-session:${sessionId}`;
     const sessionData = await redisClient.get<unknown>(sessionKey);
 
     if (!sessionData) {
-      console.warn("Session data expired or missing for", sessionId);
+      await (prisma as any).processed_webhook_events.create({
+        data: { eventId: event.id, gateway: "STRIPE" },
+      });
       return res.status(200).send("No session found, skipping order creation");
     }
 
@@ -786,6 +650,9 @@ export const createOrder = async (req: Request, res: Response, next: NextFunctio
       session,
     });
 
+    await (prisma as any).processed_webhook_events.create({
+      data: { eventId: event.id, gateway: "STRIPE" },
+    });
     return res.status(200).json({
       received: true,
       message: "Order processed successfully",
@@ -795,100 +662,40 @@ export const createOrder = async (req: Request, res: Response, next: NextFunctio
   }
 };
 
-export const confirmPaymentSession = async (req: any, res: Response, next: NextFunction) => {
-  try {
-    if (req.role !== "user" || !req.user?.id) {
-      return res.status(403).json({
-        success: false,
-        message: "Only users can confirm their payment.",
-      });
-    }
-
-    const sessionId =
-      typeof req.body?.sessionId === "string" ? req.body.sessionId : "";
-    const paymentIntentId =
-      typeof req.body?.paymentIntentId === "string"
-        ? req.body.paymentIntentId
-        : "";
-
-    if (!sessionId || !paymentIntentId) {
-      return res.status(400).json({
-        success: false,
-        message: "Payment session ID and payment intent ID are required.",
-      });
-    }
-
-    const stripe = getStripeClient();
-    const paymentIntent = await stripe.paymentIntents.retrieve(paymentIntentId);
-
-    if (paymentIntent.status !== "succeeded") {
-      return res.status(400).json({
-        success: false,
-        message: "Payment is not completed yet.",
-      });
-    }
-
-    if (
-      paymentIntent.metadata?.sessionId &&
-      paymentIntent.metadata.sessionId !== sessionId
-    ) {
-      return res.status(403).json({
-        success: false,
-        message: "Payment session does not match this payment.",
-      });
-    }
-
-    if (
-      paymentIntent.metadata?.userId &&
-      paymentIntent.metadata.userId !== req.user.id
-    ) {
-      return res.status(403).json({
-        success: false,
-        message: "Payment does not belong to this user.",
-      });
-    }
-
-    const existingOrders = await prisma.orders.findMany({
-      where: {
-        userId: req.user.id,
-        paymentIntentId,
-      },
+export const confirmPaymentSession = async (req: any, res: Response) => {
+  if (req.role !== "user" || !req.user?.id) {
+    return res.status(403).json({
+      success: false,
+      message: "Only customers can confirm checkout.",
     });
-
-    if (existingOrders.length > 0) {
-      return res.status(200).json({
-        success: true,
-        message: "Order already confirmed.",
-        orders: existingOrders,
-      });
-    }
-
-    const sessionKey = `payment-session:${sessionId}`;
-    const sessionData = await redisClient.get<unknown>(sessionKey);
-
-    if (!sessionData) {
-      return res.status(404).json({
-        success: false,
-        message: "Payment session expired before order creation.",
-      });
-    }
-
-    const session = parseStoredSession<PaymentSessionData>(sessionData);
-    const orders = await createOrdersForPaymentSession({
-      paymentIntent,
-      sessionId,
-      userId: req.user.id,
-      session,
-    });
-
-    return res.status(201).json({
-      success: true,
-      message: "Order confirmed successfully.",
-      orders,
-    });
-  } catch (error) {
-    return next(error);
   }
+
+  const demoLocked = isDemoPaymentLockEnabled();
+  await writePaymentAudit({
+    userId: req.user.id,
+    gateway: "STRIPE_CARD",
+    paymentMethod: "STRIPE_CARD",
+    action: "LEGACY_PAYMENT_CONFIRMATION_BLOCKED",
+    ipAddress: req.ip,
+    status: "BLOCKED",
+    reason: demoLocked
+      ? "demo_mode_prevents_paid_order_creation"
+      : "legacy_confirmation_route_retired",
+    endpoint: req.originalUrl,
+  });
+
+  return res.status(demoLocked ? 403 : 410).json({
+    success: false,
+    demoLocked,
+    status: demoLocked ? "DEMO_PAYMENT_BLOCKED" : undefined,
+    code: demoLocked
+      ? "DEMO_MODE_FINAL_CHARGE_LOCKED"
+      : "LEGACY_CHECKOUT_ROUTE_RETIRED",
+    gateway: "STRIPE_CARD",
+    message: demoLocked
+      ? "Payment confirmation is locked in Demo Mode. No charge or paid order was created."
+      : "Use the prepared checkout execution route.",
+  });
 };
 
 // get logged-in user's orders

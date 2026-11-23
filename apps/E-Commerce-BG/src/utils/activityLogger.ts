@@ -35,6 +35,14 @@ const sensitiveKeys = [
   "authorization",
   "secret",
   "cookie",
+  "card",
+  "cvc",
+  "cvv",
+  "accountNumber",
+  "walletNumber",
+  "bankReference",
+  "pin",
+  "otp",
 ];
 
 const activityLogModel = () => (prisma as any).activity_logs;
@@ -132,7 +140,10 @@ const getActor = (req: any, responseBody: unknown): ActivityActor => {
   const requestRole = normalizeRole(req.role || requestAccount?.role);
   const responseActor = getActorFromResponse(responseBody);
   const tokenActor = getActorFromToken(req);
-  const bodyEmail = normalizeText(req.body?.email);
+  const isPaymentRoute = /\/(payments?|payout)/i.test(
+    String(req.originalUrl || req.url || "")
+  );
+  const bodyEmail = isPaymentRoute ? "" : normalizeText(req.body?.email);
 
   return {
     userId: requestAccount?.id || responseActor.userId || tokenActor.userId,
@@ -200,6 +211,9 @@ const inferRoleFromPath = (endpoint: string): ActivityActor["userRole"] => {
 const getTargetDetails = (req: any): Pick<ActivityDetails, "targetId" | "targetName"> => {
   const body = req.body && typeof req.body === "object" ? req.body : {};
   const params = req.params && typeof req.params === "object" ? req.params : {};
+  const isPaymentRoute = /\/(payments?|payout)/i.test(
+    String(req.originalUrl || req.url || "")
+  );
 
   return {
     targetId:
@@ -209,20 +223,23 @@ const getTargetDetails = (req: any): Pick<ActivityDetails, "targetId" | "targetN
       params.sellerId ||
       params.userId ||
       params.orderId ||
-      body.targetId ||
-      body.id ||
-      body.productId ||
-      body.shopId ||
-      body.sellerId ||
-      body.userId ||
-      body.orderId,
-    targetName:
-      body.targetName ||
-      body.name ||
-      body.title ||
-      body.public_name ||
-      body.email ||
-      body.shopName,
+      (isPaymentRoute
+        ? undefined
+        : body.targetId ||
+          body.id ||
+          body.productId ||
+          body.shopId ||
+          body.sellerId ||
+          body.userId ||
+          body.orderId),
+    targetName: isPaymentRoute
+      ? undefined
+      : body.targetName ||
+        body.name ||
+        body.title ||
+        body.public_name ||
+        body.email ||
+        body.shopName,
   };
 };
 

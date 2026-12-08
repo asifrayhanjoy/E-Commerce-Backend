@@ -3,6 +3,8 @@ import ImageKit from "imagekit";
 import jwt from "jsonwebtoken";
 import prisma from "../libs/prisma";
 import { Prisma } from "@prisma/client";
+import { catalogCacheGet, catalogCacheSet, invalidateCatalogCache } from "../utils/catalogCache";
+import { recordDomainEvent } from "../../../src/utils/domainEvents";
 
 declare global {
   namespace Express {
@@ -177,6 +179,7 @@ const normalizeProductReview = (review: any) => {
     id,
     rating: Number(review?.rating) || 0,
     comment,
+    verifiedPurchase: review?.verifiedPurchase === true,
     createdAt: review?.createdAt || null,
     user,
   };
@@ -257,6 +260,111 @@ const getOptionalDate = (value: unknown) => {
   return Number.isNaN(date.getTime()) ? null : date;
 };
 
+const getStructuredItems = (
+  value: unknown,
+  fieldName: string
+): Record<string, unknown>[] => {
+  if (value === undefined || value === null) {
+    return [];
+  }
+  if (!Array.isArray(value)) {
+    throw new ValidationError(`${fieldName} must be an array`);
+  }
+
+  return value.map((item, index) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new ValidationError(`${fieldName} item ${index + 1} is invalid`);
+    }
+    return item as Record<string, unknown>;
+  });
+};
+
+const getRequiredText = (
+  item: Record<string, unknown>,
+  key: string,
+  fieldName: string
+) => {
+  const value = typeof item[key] === "string" ? item[key].trim() : "";
+  if (!value) {
+    throw new ValidationError(`${fieldName} requires ${key}`);
+  }
+  return value;
+};
+
+const normalizeFeatureItems = (value: unknown, fieldName: string) =>
+  getStructuredItems(value, fieldName).map((item) => ({
+    title: getRequiredText(item, "title", fieldName),
+    description: getRequiredText(item, "description", fieldName),
+  }));
+
+const normalizeSteps = (value: unknown) =>
+  getStructuredItems(value, "howItWorks").map((item, index) => {
+    const requestedStepNumber = Number(item.stepNumber);
+    return {
+      stepNumber:
+        Number.isInteger(requestedStepNumber) && requestedStepNumber > 0
+          ? requestedStepNumber
+          : index + 1,
+      title: getRequiredText(item, "title", "howItWorks"),
+      description: getRequiredText(item, "description", "howItWorks"),
+    };
+  });
+
+const normalizePricingPlans = (value: unknown) =>
+  getStructuredItems(value, "pricingPlans").map((item, index) => {
+    const name = getRequiredText(item, "name", "pricingPlans");
+    const price = Number(item.price);
+    const regularPrice =
+      item.regularPrice === undefined || item.regularPrice === null
+        ? null
+        : Number(item.regularPrice);
+    if (!Number.isFinite(price) || price < 0) {
+      throw new ValidationError(`pricingPlans item ${index + 1} has an invalid price`);
+    }
+    if (
+      regularPrice !== null &&
+      (!Number.isFinite(regularPrice) || regularPrice < 0)
+    ) {
+      throw new ValidationError(
+        `pricingPlans item ${index + 1} has an invalid regular price`
+      );
+    }
+
+    return {
+      name,
+      durationOrSpec:
+        typeof item.durationOrSpec === "string" ? item.durationOrSpec.trim() : "",
+      price,
+      regularPrice,
+      inStock: item.inStock !== false,
+    };
+  });
+
+const normalizeStringList = (value: unknown, fieldName: string) => {
+  if (value === undefined || value === null || value === "") {
+    return [];
+  }
+  const items = Array.isArray(value)
+    ? value
+    : typeof value === "string"
+      ? value.split(/\r?\n/)
+      : null;
+  if (!items) {
+    throw new ValidationError(`${fieldName} must be an array of strings`);
+  }
+
+  return items
+    .map((item) => (typeof item === "string" ? item.trim() : ""))
+    .filter(Boolean)
+    .slice(0, 30);
+};
+
+const normalizeFaqs = (value: unknown) =>
+  getStructuredItems(value, "faqs").map((item) => ({
+    question: getRequiredText(item, "question", "faqs"),
+    answer: getRequiredText(item, "answer", "faqs"),
+  }));
+
 const normalizeSlugValue = (value: unknown) => {
   if (typeof value !== "string") {
     return "";
@@ -269,7 +377,11 @@ const normalizeSlugValue = (value: unknown) => {
     .replace(/^-+|-+$/g, "");
 };
 
-const getUniqueProductSlug = async (requestedSlug: unknown, title: unknown) => {
+const getUniqueProductSlug = async (
+  requestedSlug: unknown,
+  title: unknown,
+  excludeProductId?: string
+) => {
   const baseSlug =
     normalizeSlugValue(requestedSlug) ||
     normalizeSlugValue(title) ||
@@ -284,7 +396,7 @@ const getUniqueProductSlug = async (requestedSlug: unknown, title: unknown) => {
     },
   });
 
-  if (!existingProduct) {
+  if (!existingProduct || existingProduct.id === excludeProductId) {
     return baseSlug;
   }
 
@@ -299,7 +411,7 @@ const getUniqueProductSlug = async (requestedSlug: unknown, title: unknown) => {
       },
     });
 
-    if (!existingProductWithSuffix) {
+    if (!existingProductWithSuffix || existingProductWithSuffix.id === excludeProductId) {
       return slug;
     }
   }
@@ -1114,6 +1226,431 @@ export const deleteProductImage = async ( req: Request, res: Response, next: Nex
   }
 };
 
+const refreshProductReviewSummary = async (productId: string) => {
+  const summary = await prisma.productReviews.aggregate({
+    where: { productId },
+    _avg: { rating: true },
+  });
+  await prisma.products.update({
+    where: { id: productId },
+    data: { ratings: summary._avg.rating || 0 },
+  });
+};
+
+const hasVerifiedProductPurchase = async (userId: string, productId: string) => {
+  const paidOrders = await prisma.orders.findMany({
+    where: { userId, paymentStatus: "PAID" },
+    select: { cart: true },
+  });
+
+  return paidOrders.some((order) => {
+    if (!Array.isArray(order.cart)) return false;
+    return order.cart.some((item) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+      const orderItem = item as Record<string, unknown>;
+      return String(orderItem.id || orderItem.productId || "") === productId;
+    });
+  });
+};
+
+export const getProductReviews = async (
+  req: any,
+  res: Response,
+  next: NextFunction
+) => {
+  try {
+    const productId = String(req.params.productId || "");
+    if (!/^[a-f\d]{24}$/i.test(productId)) {
+      return next(new ValidationError("Invalid product id"));
+    }
+    const reviews = await prisma.productReviews.findMany({
+      where: { productId },
+      include: { user: { select: { id: true, name: true } } },
+      orderBy: { createdAt: "desc" },
+    });
+    return res.status(200).json({
+      success: true,
+      reviews: reviews.map((review) => ({
+        id: review.id,
+        rating: review.rating,
+        comment: review.comment,
+        verifiedPurchase: review.verifiedPurchase,
+        createdAt: review.createdAt,
+        updatedAt: review.updatedAt,
+        user: {
+          id: review.userId,
+          name: review.user?.name || "Customer",
+        },
+      })),
+    });
+  } catch (error) {
+    return next(error);
+  }
+};
+
+export const createProductReview = async (
+  req: any,
+  res: Response,
+  next: NextFunction
+) => {
+  try {
+    if (req.role !== "user" || !req.user?.id) {
+      return next(new AuthError("Only logged-in users can submit reviews"));
+    }
+    const productId = String(req.params.productId || "");
+    const rating = Number(req.body?.rating);
+    const comment = String(req.body?.comment || "").trim();
+    if (!/^[a-f\d]{24}$/i.test(productId)) {
+      return next(new ValidationError("Invalid product id"));
+    }
+    if (!Number.isFinite(rating) || rating < 1 || rating > 5) {
+      return next(new ValidationError("Rating must be between 1 and 5"));
+    }
+    if (!comment || comment.length > 2000) {
+      return next(new ValidationError("Review comment is required and must be 2000 characters or less"));
+    }
+    const product = await prisma.products.findUnique({
+      where: { id: productId },
+      include: { Shop: { select: { sellerId: true } } },
+    });
+    if (!product) {
+      return next(new NotFoundError("Product not found"));
+    }
+    const verifiedPurchase = await hasVerifiedProductPurchase(
+      req.user.id,
+      productId
+    );
+    const review = await prisma.$transaction(async (tx) => {
+      const priorReview = await tx.productReviews.findUnique({
+        where: { productId_userId: { productId, userId: req.user.id } },
+        select: { id: true },
+      });
+      const savedReview = await tx.productReviews.upsert({
+        where: { productId_userId: { productId, userId: req.user.id } },
+        update: { rating, comment, verifiedPurchase },
+        create: {
+          productId,
+          userId: req.user.id,
+          rating,
+          comment,
+          verifiedPurchase,
+        },
+        include: { user: { select: { id: true, name: true } } },
+      });
+      await recordDomainEvent(tx, {
+        eventType: priorReview
+          ? "product.review.updated"
+          : "product.review.created",
+        aggregateType: "product_review",
+        aggregateId: savedReview.id,
+        payload: {
+          productId,
+          reviewId: savedReview.id,
+          userId: req.user.id,
+          sellerId: product.Shop.sellerId,
+          productTitle: product.title,
+        },
+      });
+      return savedReview;
+    });
+    await refreshProductReviewSummary(productId);
+    return res.status(201).json({
+      success: true,
+      review: {
+        id: review.id,
+        rating: review.rating,
+        comment: review.comment,
+        verifiedPurchase: review.verifiedPurchase,
+        createdAt: review.createdAt,
+        updatedAt: review.updatedAt,
+        user: { id: review.userId, name: review.user?.name || "Customer" },
+      },
+    });
+  } catch (error) {
+    return next(error);
+  }
+};
+
+export const updateProductReview = async (
+  req: any,
+  res: Response,
+  next: NextFunction
+) => {
+  try {
+    if (req.role !== "user" || !req.user?.id) {
+      return next(new AuthError("Only logged-in users can edit reviews"));
+    }
+    const reviewId = String(req.params.reviewId || "");
+    if (!/^[a-f\d]{24}$/i.test(reviewId)) {
+      return next(new ValidationError("Invalid review id"));
+    }
+    const review = await prisma.productReviews.findUnique({ where: { id: reviewId } });
+    if (!review) {
+      return next(new NotFoundError("Review not found"));
+    }
+    if (review.userId !== req.user.id) {
+      return res.status(403).json({
+        success: false,
+        code: "REVIEW_FORBIDDEN",
+        message: "You can only edit your own review.",
+      });
+    }
+    const rating = req.body?.rating === undefined ? review.rating : Number(req.body.rating);
+    const comment =
+      req.body?.comment === undefined ? review.comment : String(req.body.comment).trim();
+    if (!Number.isFinite(rating) || rating < 1 || rating > 5) {
+      return next(new ValidationError("Rating must be between 1 and 5"));
+    }
+    if (!comment || comment.length > 2000) {
+      return next(new ValidationError("Review comment is required and must be 2000 characters or less"));
+    }
+    const product = await prisma.products.findUnique({
+      where: { id: review.productId },
+      select: { title: true, Shop: { select: { sellerId: true } } },
+    });
+    if (!product) {
+      return next(new NotFoundError("Product not found"));
+    }
+    const updated = await prisma.$transaction(async (tx) => {
+      const savedReview = await tx.productReviews.update({
+        where: { id: reviewId },
+        data: { rating, comment },
+        include: { user: { select: { id: true, name: true } } },
+      });
+      await recordDomainEvent(tx, {
+        eventType: "product.review.updated",
+        aggregateType: "product_review",
+        aggregateId: savedReview.id,
+        payload: {
+          productId: review.productId,
+          reviewId: savedReview.id,
+          userId: req.user.id,
+          sellerId: product.Shop.sellerId,
+          productTitle: product.title,
+        },
+      });
+      return savedReview;
+    });
+    await refreshProductReviewSummary(review.productId);
+    return res.status(200).json({
+      success: true,
+      review: {
+        id: updated.id,
+        rating: updated.rating,
+        comment: updated.comment,
+        verifiedPurchase: updated.verifiedPurchase,
+        createdAt: updated.createdAt,
+        updatedAt: updated.updatedAt,
+        user: { id: updated.userId, name: updated.user?.name || "Customer" },
+      },
+    });
+  } catch (error) {
+    return next(error);
+  }
+};
+
+export const deleteProductReview = async (
+  req: any,
+  res: Response,
+  next: NextFunction
+) => {
+  try {
+    if (req.role !== "user" || !req.user?.id) {
+      return next(new AuthError("Only logged-in users can delete reviews"));
+    }
+    const reviewId = String(req.params.reviewId || "");
+    if (!/^[a-f\d]{24}$/i.test(reviewId)) {
+      return next(new ValidationError("Invalid review id"));
+    }
+    const review = await prisma.productReviews.findUnique({ where: { id: reviewId } });
+    if (!review) {
+      return next(new NotFoundError("Review not found"));
+    }
+    if (review.userId !== req.user.id) {
+      return res.status(403).json({
+        success: false,
+        code: "REVIEW_FORBIDDEN",
+        message: "You can only delete your own review.",
+      });
+    }
+    const product = await prisma.products.findUnique({
+      where: { id: review.productId },
+      select: { title: true, Shop: { select: { sellerId: true } } },
+    });
+    if (!product) {
+      return next(new NotFoundError("Product not found"));
+    }
+    await prisma.$transaction(async (tx) => {
+      await tx.productReviews.delete({ where: { id: reviewId } });
+      await recordDomainEvent(tx, {
+        eventType: "product.review.deleted",
+        aggregateType: "product_review",
+        aggregateId: review.id,
+        payload: {
+          productId: review.productId,
+          reviewId: review.id,
+          userId: req.user.id,
+          sellerId: product.Shop.sellerId,
+          productTitle: product.title,
+        },
+      });
+    });
+    await refreshProductReviewSummary(review.productId);
+    return res.status(200).json({ success: true });
+  } catch (error) {
+    return next(error);
+  }
+};
+
+export const updateProduct = async (
+  req: any,
+  res: Response,
+  next: NextFunction
+) => {
+  try {
+    const { productId } = req.params;
+    if (!/^[a-f\d]{24}$/i.test(String(productId || ""))) {
+      return next(new ValidationError("Invalid product id"));
+    }
+
+    const seller = req.seller ?? (req.role === "seller" ? req.user : undefined);
+    const shopId = seller?.shop?.id;
+    if (!shopId) {
+      return next(new AuthError("Seller shop not found"));
+    }
+
+    const product = await prisma.products.findUnique({
+      where: { id: productId },
+      select: { id: true, shopId: true, title: true },
+    });
+    if (!product) {
+      return next(new ValidationError("Product not found"));
+    }
+    if (product.shopId !== shopId) {
+      return next(new AuthError("You can only update products in your own shop"));
+    }
+
+    const body = req.body || {};
+    const data: Record<string, unknown> = {};
+    const scalarFields = [
+      "title",
+      "short_description",
+      "detailed_description",
+      "returnPolicy",
+      "warranty",
+      "video_url",
+      "category",
+      "subCategory",
+      "brand",
+      "stock",
+      "sale_price",
+      "regular_price",
+      "status",
+      "cashOnDelivery",
+    ] as const;
+
+    for (const field of scalarFields) {
+      if (body[field] !== undefined) data[field] = body[field];
+    }
+    if (body.tags !== undefined) {
+      data.tags = Array.isArray(body.tags) ? body.tags.join(",") : String(body.tags);
+    }
+    if (body.colors !== undefined) {
+      data.colors = Array.isArray(body.colors) ? body.colors.join(",") : String(body.colors);
+    }
+    if (body.sizes !== undefined) {
+      data.sizes = Array.isArray(body.sizes) ? body.sizes : [];
+    }
+    if (body.highlights !== undefined) {
+      data.highlights = Array.isArray(body.highlights)
+        ? body.highlights
+        : String(body.highlights).split("\n").map((item) => item.trim()).filter(Boolean);
+    }
+    if (body.deliveryOptions !== undefined) {
+      data.deliveryOptions = Array.isArray(body.deliveryOptions)
+        ? body.deliveryOptions
+        : String(body.deliveryOptions).split(",").map((item) => item.trim()).filter(Boolean);
+    }
+    if (body.discountCodes !== undefined) {
+      data.discount_codes = Array.isArray(body.discountCodes) ? body.discountCodes : [];
+    }
+    if (body.customProperties !== undefined) {
+      data.custom_properties = body.customProperties;
+    }
+    if (body.custom_specifications !== undefined) {
+      data.custom_specifications = body.custom_specifications;
+    }
+    if (body.whatYouGet !== undefined) {
+      data.whatYouGet = normalizeFeatureItems(body.whatYouGet, "whatYouGet");
+    }
+    if (body.pricingPlans !== undefined) {
+      data.pricingPlans = normalizePricingPlans(body.pricingPlans);
+    }
+    if (body.howItWorks !== undefined) {
+      data.howItWorks = normalizeSteps(body.howItWorks);
+    }
+    if (body.suitableFor !== undefined) {
+      data.suitableFor = normalizeStringList(body.suitableFor, "suitableFor");
+    }
+    if (body.notSuitableFor !== undefined) {
+      data.notSuitableFor = normalizeStringList(
+        body.notSuitableFor,
+        "notSuitableFor"
+      );
+    }
+    if (body.faqs !== undefined) {
+      data.faqs = normalizeFaqs(body.faqs);
+    }
+    if (Array.isArray(body.images)) {
+      const validImages = body.images
+        .filter(
+          (image: any) =>
+            image &&
+            typeof image.fileId === "string" &&
+            image.fileId.trim() &&
+            typeof image.file_url === "string" &&
+            image.file_url.trim()
+        )
+        .slice(0, 5);
+      data.images = {
+        deleteMany: {},
+        create: validImages.map((image: any) => ({
+          file_id: image.fileId.trim(),
+          url: image.file_url.trim(),
+        })),
+      };
+    }
+    if (body.starting_date !== undefined) {
+      data.starting_date = getOptionalDate(body.starting_date);
+    }
+    if (body.ending_date !== undefined) {
+      data.ending_date = getOptionalDate(body.ending_date);
+    }
+
+    if (body.slug !== undefined) {
+      data.slug = await getUniqueProductSlug(body.slug, String(body.title || product.title), productId);
+    }
+
+    if (Object.keys(data).length === 0) {
+      return next(new ValidationError("No supported product fields were provided"));
+    }
+
+    const updated = await prisma.products.update({
+      where: { id: productId },
+      data: data as any,
+      include: { images: true, Shop: true },
+    });
+    invalidateCatalogCache();
+
+    return res.status(200).json({
+      success: true,
+      product: withPublicProductShopImages(updated),
+    });
+  } catch (error) {
+    return next(error);
+  }
+};
+
 // create product controller
 export const createProduct = async (req: any, res: Response, next: NextFunction ) => {
   try {
@@ -1121,6 +1658,15 @@ export const createProduct = async (req: any, res: Response, next: NextFunction 
       title,
       short_description,
       detailed_description,
+      highlights = [],
+      whatYouGet = [],
+      pricingPlans = [],
+      howItWorks = [],
+      suitableFor = [],
+      notSuitableFor = [],
+      faqs = [],
+      returnPolicy,
+      deliveryOptions = [],
       warranty,
       custom_specifications,
       slug,
@@ -1143,7 +1689,9 @@ export const createProduct = async (req: any, res: Response, next: NextFunction 
     } = req.body;
 
     const validImages = Array.isArray(images)
-      ? images.filter((image: any) => image && image.fileId && image.file_url)
+      ? images
+          .filter((image: any) => image && image.fileId && image.file_url)
+          .slice(0, 5)
       : [];
 
     if (
@@ -1186,6 +1734,23 @@ export const createProduct = async (req: any, res: Response, next: NextFunction 
         title,
         short_description,
         detailed_description,
+        highlights: Array.isArray(highlights)
+          ? highlights.map((item: unknown) => String(item).trim()).filter(Boolean).slice(0, 20)
+          : typeof highlights === "string"
+            ? highlights.split("\n").map((item) => item.trim()).filter(Boolean).slice(0, 20)
+            : [],
+        whatYouGet: normalizeFeatureItems(whatYouGet, "whatYouGet"),
+        pricingPlans: normalizePricingPlans(pricingPlans),
+        howItWorks: normalizeSteps(howItWorks),
+        suitableFor: normalizeStringList(suitableFor, "suitableFor"),
+        notSuitableFor: normalizeStringList(notSuitableFor, "notSuitableFor"),
+        faqs: normalizeFaqs(faqs),
+        returnPolicy: typeof returnPolicy === "string" ? returnPolicy.trim().slice(0, 500) : null,
+        deliveryOptions: Array.isArray(deliveryOptions)
+          ? deliveryOptions.map((item: unknown) => String(item).trim()).filter(Boolean).slice(0, 20)
+          : typeof deliveryOptions === "string"
+            ? deliveryOptions.split(",").map((item) => item.trim()).filter(Boolean).slice(0, 20)
+            : [],
         warranty,
         slug: uniqueSlug,
         tags: Array.isArray(tags) ? tags.join(",") : tags,
@@ -1443,6 +2008,9 @@ export const getAllProducts = async ( req: Request, res: Response, next: NextFun
     const limit = parseInt(req.query.limit as string) || 20;
     const skip = (page - 1) * limit;
     const type = req.query.type;
+    const cacheKey = `catalog:list:${page}:${limit}:${String(type || "top")}`;
+    const cached = await catalogCacheGet<any>(cacheKey);
+    if (cached) return res.status(200).json({ ...cached, cached: true });
 
     const baseFilter: Prisma.productsWhereInput = {
       AND: [
@@ -1487,14 +2055,16 @@ export const getAllProducts = async ( req: Request, res: Response, next: NextFun
       }),
     ]);
 
-    res.status(200).json({
+    const responseBody = {
       products: products.map(withPublicProductShopImages),
       top10By: type === "latest" ? "latest" : "topSales",
       top10Products: top10Products.map(withPublicProductShopImages),
       total,
       currentPage: page,
       totalPages: Math.ceil(total / limit),
-    });
+    };
+    await catalogCacheSet(cacheKey, responseBody, 60);
+    res.status(200).json(responseBody);
   } catch (error) {
     next(error);
   }
@@ -1980,19 +2550,6 @@ export const getProductDetails = async ( req: Request, res: Response, next: Next
           include: {
             avatar: true,
             sellers: true,
-            reviews: {
-              orderBy: {
-                createdAt: "desc",
-              },
-              include: {
-                user: {
-                  select: {
-                    id: true,
-                    name: true,
-                  },
-                },
-              },
-            },
           },
         },
       },
@@ -2006,14 +2563,12 @@ export const getProductDetails = async ( req: Request, res: Response, next: Next
     }
 
     const rawProductReviews = await getRawProductReviews(product.id);
-    const shopReviews = product.Shop?.reviews?.map(normalizeProductReview) || [];
-    const reviews = rawProductReviews.length > 0 ? rawProductReviews : shopReviews;
 
     return res.status(200).json({
       success: true,
       product: {
         ...withPublicProductShopImages(product),
-        reviews,
+        reviews: rawProductReviews,
       },
     });
   } catch (error) {

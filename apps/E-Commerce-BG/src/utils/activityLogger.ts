@@ -435,7 +435,10 @@ export const activityLoggerMiddleware = (
         endpoint: getSafeEndpoint(req),
         status,
       }).catch((error) => {
-        console.error("Failed to save activity log:", error);
+        console.error("Failed to save activity log", {
+          requestId: req.requestId || req.headers["x-request-id"] || "unknown",
+          errorName: error instanceof Error ? error.name : "UnknownError",
+        });
       });
     });
   });

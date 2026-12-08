@@ -14,6 +14,7 @@ import {
   loginAdmin,
   registerAdmin,
 } from "../controllers/admin.controllers";
+import { getAdminObservability } from "../controllers/observability.controller";
 
 const router: Router = express.Router();
 
@@ -26,6 +27,8 @@ router.options("/v1/auth/register-admin", adminCors);
 router.options("/v1/auth/login-admin", adminCors);
 router.options("/v1/admin/dashboard", adminCors);
 router.options("/v1/auth/admin/dashboard", adminCors);
+router.options("/v1/admin/observability", adminCors);
+router.options("/v1/auth/admin/observability", adminCors);
 router.options("/v1/admin/orders", adminCors);
 router.options("/v1/auth/admin/orders", adminCors);
 router.options("/v1/admin/orders/:orderId", adminCors);
@@ -48,6 +51,8 @@ router.post("/v1/auth/register-admin", adminCors, registerAdmin);
 router.post("/v1/auth/login-admin", adminCors, loginAdmin);
 router.get("/v1/admin/dashboard", adminCors, getAdminDashboard);
 router.get("/v1/auth/admin/dashboard", adminCors, getAdminDashboard);
+router.get("/v1/admin/observability", adminCors, getAdminObservability);
+router.get("/v1/auth/admin/observability", adminCors, getAdminObservability);
 router.get("/v1/admin/orders", adminCors, getAdminOrders);
 router.get("/v1/auth/admin/orders", adminCors, getAdminOrders);
 router.get("/v1/admin/orders/:orderId", adminCors, getAdminOrder);

@@ -1,12 +1,13 @@
 import { NextFunction, Request, Response } from "express";
 import prisma from "../packages/libs/prisma";
-import { validateRegistrationData, checkOtpRestrictions, trackOtpRequests, sendOtp, verifyOtp, deleteOtp, handleForgotPassword, verifyForgotPasswordOtp, } from "../utils/auth.helper";
+import { validateRegistrationData } from "../utils/auth.helper";
 import { AuthError, ValidationError } from "../packages/error-handler";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import { authCookieOptions, setCookie } from "../utils/cookic/set.cookic";
 import Stripe from "stripe";
 import ImageKit from "imagekit";
+import { createRefreshSession, detectRefreshReuse, rotateRefreshSession, revokeRefreshFamily, revokeAccountRefreshSessions } from "../utils/tokenSecurity";
 
 const isPlaceholderCredential = (value: string) =>
   /(?:demo|fake|placeholder|sandbox|example|change[-_ ]?me)/i.test(value) ||
@@ -579,6 +580,16 @@ const defaultSiteCustomization: {
   subCategories: Record<string, string[]>;
   logoUrl: string;
   bannerUrl: string;
+  topBannerImageUrl: string;
+  topBannerHeadline: string;
+  topBannerBadge: string;
+  topBannerCtaLink: string;
+  topBannerActive: boolean;
+  welcomePopupTitle: string;
+  welcomePopupOfferBadge: string;
+  welcomePopupImageUrl: string;
+  welcomePopupCtaLink: string;
+  welcomePopupActive: boolean;
 } = {
   categories: [
     "Electronics",
@@ -594,6 +605,16 @@ const defaultSiteCustomization: {
   },
   logoUrl: "",
   bannerUrl: "",
+  topBannerImageUrl: "",
+  topBannerHeadline: "",
+  topBannerBadge: "",
+  topBannerCtaLink: "",
+  topBannerActive: false,
+  welcomePopupTitle: "",
+  welcomePopupOfferBadge: "",
+  welcomePopupImageUrl: "",
+  welcomePopupCtaLink: "",
+  welcomePopupActive: true,
 };
 
 const normalizeSiteStringArray = (value: unknown) =>
@@ -664,6 +685,47 @@ const mapSiteCustomization = (config?: SiteConfigAccount) => {
                   : typeof config?.coverBannerUrl === "string"
                     ? config.coverBannerUrl
                     : "",
+    topBannerImageUrl:
+      typeof (config as any)?.topBannerImageUrl === "string"
+        ? (config as any).topBannerImageUrl
+        : "",
+    topBannerHeadline:
+      typeof (config as any)?.topBannerHeadline === "string"
+        ? (config as any).topBannerHeadline
+        : "",
+    topBannerBadge:
+      typeof (config as any)?.topBannerBadge === "string"
+        ? (config as any).topBannerBadge
+        : "",
+    topBannerCtaLink:
+      typeof (config as any)?.topBannerCtaLink === "string"
+        ? (config as any).topBannerCtaLink
+        : "",
+    topBannerActive: (config as any)?.topBannerActive === true,
+    welcomePopupTitle:
+      typeof (config as any)?.welcomePopupTitle === "string"
+        ? (config as any).welcomePopupTitle
+        : "",
+    welcomePopupOfferBadge:
+      typeof (config as any)?.welcomePopupOfferBadge === "string"
+        ? (config as any).welcomePopupOfferBadge
+        : "",
+    welcomePopupImageUrl:
+      typeof (config as any)?.welcomePopupImageUrl === "string"
+        ? (config as any).welcomePopupImageUrl
+        : "",
+    welcomePopupCtaLink:
+      typeof (config as any)?.welcomePopupCtaLink === "string"
+        ? (config as any).welcomePopupCtaLink
+        : "",
+    welcomePopupActive: (config as any)?.welcomePopupActive !== false,
+    showcaseImages: Array.isArray((config as any)?.showcaseImages)
+      ? (config as any).showcaseImages
+          .filter((url: unknown): url is string =>
+            typeof url === "string" && url.trim().length > 0
+          )
+          .slice(0, 3)
+      : [],
     updatedAt: config?.updatedAt || null,
   };
 };
@@ -777,6 +839,22 @@ const updateSiteCustomization = async (body: any) => {
     "/admin/customization",
     "site-banner"
   );
+  const topBannerImageUrl =
+    body?.topBannerImageUrl !== undefined
+      ? await normalizeCustomizationImage(
+          body.topBannerImageUrl,
+          "/admin/customization",
+          "top-banner"
+        )
+      : undefined;
+  const welcomePopupImageUrl =
+    body?.welcomePopupImageUrl !== undefined
+      ? await normalizeCustomizationImage(
+          body.welcomePopupImageUrl,
+          "/admin/customization",
+          "welcome-popup"
+        )
+      : undefined;
 
   if (newCategories.length) {
     categories = Array.from(new Set(newCategories));
@@ -886,6 +964,52 @@ const updateSiteCustomization = async (body: any) => {
   } else {
     updateData.bannerUrl = current.bannerUrl;
     updateData.coverPhotoUrl = current.bannerUrl;
+  }
+
+  if (topBannerImageUrl !== undefined) {
+    updateData.topBannerImageUrl = topBannerImageUrl;
+  }
+  if (typeof body?.topBannerHeadline === "string") {
+    updateData.topBannerHeadline = body.topBannerHeadline.trim().slice(0, 180);
+  }
+  if (typeof body?.topBannerBadge === "string") {
+    updateData.topBannerBadge = body.topBannerBadge.trim().slice(0, 60);
+  }
+  if (typeof body?.topBannerCtaLink === "string") {
+    updateData.topBannerCtaLink = body.topBannerCtaLink.trim().slice(0, 500);
+  }
+  if (body?.topBannerActive !== undefined) {
+    updateData.topBannerActive =
+      body.topBannerActive === true || body.topBannerActive === "true";
+  }
+
+  if (typeof body?.welcomePopupTitle === "string") {
+    updateData.welcomePopupTitle = body.welcomePopupTitle.trim().slice(0, 180);
+  }
+  if (typeof body?.welcomePopupOfferBadge === "string") {
+    updateData.welcomePopupOfferBadge =
+      body.welcomePopupOfferBadge.trim().slice(0, 60);
+  }
+  if (welcomePopupImageUrl !== undefined) {
+    updateData.welcomePopupImageUrl = welcomePopupImageUrl;
+  }
+  if (typeof body?.welcomePopupCtaLink === "string") {
+    updateData.welcomePopupCtaLink =
+      body.welcomePopupCtaLink.trim().slice(0, 500);
+  }
+  if (body?.welcomePopupActive !== undefined) {
+    updateData.welcomePopupActive =
+      body.welcomePopupActive === true || body.welcomePopupActive === "true";
+  }
+  if (body?.showcaseImages !== undefined) {
+    updateData.showcaseImages = Array.isArray(body.showcaseImages)
+      ? body.showcaseImages
+          .map((url: unknown) =>
+            typeof url === "string" ? url.trim().slice(0, 2000) : ""
+          )
+          .filter((url: string) => Boolean(url))
+          .slice(0, 3)
+      : [];
   }
 
   await prisma.$runCommandRaw({
@@ -1563,7 +1687,7 @@ const getLatestImageUrl = (images: any[] | undefined, fallback: string) => {
   return images[images.length - 1]?.url || fallback;
 };
 
-const formatStorefrontDate = (value: Date | string | undefined) => {
+const formatStorefrontDate = (value: Date | string | null | undefined) => {
   if (!value) {
     return "N/A";
   }
@@ -1667,7 +1791,7 @@ const serializeSellerStorefront = (shop: any, products: any[] = []) => {
 
 // POST /register
 // 1. Validate input
-// 2. Generate OTP → store in Redis → send to email
+// 2. Hash password and create the account immediately
 
 
                           // {User}
@@ -1678,7 +1802,12 @@ export const userRegistration = async ( req: Request, res: Response, next: NextF
     const validationError = validateRegistrationData(req.body, "user");
     if (validationError) return next(validationError);
 
-    const { name, email } = req.body;
+    const name =
+      typeof req.body.name === "string" && req.body.name.trim()
+        ? req.body.name.trim()
+        : `${String(req.body.firstName || "").trim()} ${String(req.body.lastName || "").trim()}`.trim();
+    const email = String(req.body.email || "").trim().toLowerCase();
+    const password = String(req.body.password || "");
 
     const existingUser = await prisma.users.findUnique({
        where:{ email } });
@@ -1686,12 +1815,35 @@ export const userRegistration = async ( req: Request, res: Response, next: NextF
       return next(new ValidationError("User already exists with this email!"));
     }
 
-    await checkOtpRestrictions(email);
-    await trackOtpRequests(email);
-    await sendOtp(name, email);
+    const hashedPassword = await bcrypt.hash(password, 10);
+    const user = await prisma.users.create({
+      data: { name, email, password: hashedPassword },
+    });
 
-    res.status(201).json({
-      message: "OTP sent to your email. Please verify to complete registration.",
+    clearAuthCookie(res, "access_token");
+    clearAuthCookie(res, "refresh_token");
+    const refreshSession = await createRefreshSession(user.id, "user");
+    const accessToken = jwt.sign(
+      { id: user.id, role: "user" },
+      process.env.ACCESS_TOKEN_SECRET as string,
+      { expiresIn: "15m" }
+    );
+    const refreshTokenValue = jwt.sign(
+      {
+        id: user.id,
+        role: "user",
+        familyId: refreshSession.familyId,
+        jti: refreshSession.tokenId,
+      },
+      process.env.REFRESH_TOKEN_SECRET as string,
+      { expiresIn: "7d" }
+    );
+    setCookie(res, "refresh_token", refreshTokenValue);
+    setCookie(res, "access_token", accessToken);
+
+    return res.status(201).json({
+      message: "Registration successful.",
+      user: { id: user.id, email: user.email, name: user.name, role: "user" },
     });
   } catch (error) {
     return next(error);
@@ -1746,11 +1898,14 @@ export const loginUser = async ( req: Request, res: Response, next: NextFunction
       }
     );
 
-// Generate refersh token
+      const refreshSession = await createRefreshSession(user.id, "user");
+// Generate refresh token
       const refershToken = jwt.sign(
       {
         id: user.id,
         role: "user",
+        familyId: refreshSession.familyId,
+        jti: refreshSession.tokenId,
       },
       process.env.REFRESH_TOKEN_SECRET as string,
       {
@@ -1849,8 +2004,9 @@ export const loginWithGoogle = async (
       process.env.ACCESS_TOKEN_SECRET as string,
       { expiresIn: "15m" }
     );
+    const refreshSession = await createRefreshSession(user.id, "user");
     const refreshToken = jwt.sign(
-      { id: user.id, role: "user" },
+      { id: user.id, role: "user", familyId: refreshSession.familyId, jti: refreshSession.tokenId },
       process.env.REFRESH_TOKEN_SECRET as string,
       { expiresIn: "7d" }
     );
@@ -1909,6 +2065,24 @@ export const refreshToken = async ( req: any, res: Response, next: NextFunction 
     if (!decoded || !decoded.id || !decoded.role) {
       throw new ValidationError("Forbidden! Invalid refresh token.");
     }
+    const claims = decoded as any;
+    if (!claims.familyId || !claims.jti) {
+      throw new ValidationError("Forbidden! Refresh token is not a rotated session.");
+    }
+    if (await detectRefreshReuse(claims)) {
+      throw new AuthError("Refresh token reuse detected. Session family revoked.");
+    }
+    let rotated;
+    try {
+      rotated = await rotateRefreshSession({
+        familyId: claims.familyId,
+        jti: claims.jti,
+        accountId: claims.id,
+        role: claims.role,
+      });
+    } catch (error: any) {
+      throw new AuthError(error?.message || "Refresh token expired or revoked.");
+    }
 
     let account;
     if (decoded.role === "user")
@@ -1921,6 +2095,13 @@ export const refreshToken = async ( req: any, res: Response, next: NextFunction 
       where: { id: decoded.id },
       include: {shop: true}
     });
+    } else if (decoded.role === "admin") {
+      account = /^[a-f\d]{24}$/i.test(decoded.id)
+        ? await (prisma as any).admins?.findUnique({ where: { id: decoded.id } })
+        : null;
+      if (!account && decoded.id === "default-admin") {
+        account = { id: "default-admin", name: "Admin", email: "", role: "admin" };
+      }
     }
 
     if (!account) {
@@ -1932,11 +2113,26 @@ export const refreshToken = async ( req: any, res: Response, next: NextFunction 
       process.env.ACCESS_TOKEN_SECRET as string,
       { expiresIn: "15m" }
     );
+    const newRefreshToken = jwt.sign(
+      {
+        id: decoded.id,
+        role: decoded.role,
+        familyId: claims.familyId,
+        jti: rotated.tokenId,
+      },
+      process.env.REFRESH_TOKEN_SECRET as string,
+      { expiresIn: "7d" }
+    );
 
     if (decoded.role === "user") {
       setCookie(res, "access_token", newAccessToken);
+      setCookie(res, "refresh_token", newRefreshToken);
     }else if (decoded.role === "seller") {
       setCookie(res, "seller-access-token", newAccessToken);
+      setCookie(res, "seller-refresh-token", newRefreshToken);
+    } else if (decoded.role === "admin") {
+      setCookie(res, "admin-access-token", newAccessToken);
+      setCookie(res, "admin-refresh-token", newRefreshToken);
     }
 
     req.role = decoded.role
@@ -2117,63 +2313,37 @@ export const deleteUserAddress = async ( req: any, res: Response, next: NextFunc
   }
 };
 
-//  Verify User
-export const verifyUser = async ( req: Request, res: Response, next: NextFunction ) => {
-  try {
-    const { email, otp, password, name } = req.body;
-
-    if (!email || !otp || !password || !name) {
-      return next(new ValidationError("All fields are required!"));
-    }
-
-    const existingUser = await prisma.users.findUnique({ where: { email } });
-    if (existingUser) {
-      return next(new ValidationError("User already exists with this email!"));
-    }
-
-    // Verify OTP — throws if incorrect
-    await verifyOtp(email, otp);
-
-    // Hash the password
-    const hashedPassword = await bcrypt.hash(password, 10);
-
-    // Create user in MongoDB
-    await prisma.users.create({
-      data: { name, email, password: hashedPassword },
-    });
-
-    // Delete OTP from Redis
-    await deleteOtp(email);
-
-    // Return success
-    res.status(201).json({ status: "success" });
-  } catch (error) {
-    return next(error);
-  }
-};
-
 // User Forgot Password
 export const userForgotPassword = async ( req: Request, res: Response, next: NextFunction ) => {
-  await handleForgotPassword( req, res, next, "user");
-};
-
-// Verify forgot password OTP
-export const verifyUserForgotPassword = async ( req: Request, res: Response, next: NextFunction ) => {
-  await verifyForgotPasswordOtp( req, res, next);
+  return resetUserPassword(req, res, next);
 };
 
 // Reset user password
 export const resetUserPassword = async ( req: Request, res: Response, next: NextFunction ) => {
   try {
-    const { email, newPassword } = req.body;
+    const email = String(req.body.email || "").trim().toLowerCase();
+    const newPassword = String(req.body.newPassword || req.body.password || "");
 
     if (!email || !newPassword) {
       return next(
         new ValidationError("Email and new password are required!")
       );
     }
+    if (
+      newPassword.length < 7 ||
+      !/[A-Z]/.test(newPassword) ||
+      !/[a-z]/.test(newPassword) ||
+      !/\d/.test(newPassword) ||
+      !/[^A-Za-z0-9\s]/.test(newPassword)
+    ) {
+      return next(
+        new ValidationError(
+          "Password must contain 7+ characters, uppercase, lowercase, number, and a symbol."
+        )
+      );
+    }
 
-    const user = await prisma.users.findUnique({where: { email },});
+    const user = await prisma.users.findUnique({ where: { email } });
 
     if (!user) {
       return next(
@@ -2181,26 +2351,29 @@ export const resetUserPassword = async ( req: Request, res: Response, next: Next
       );
     }
 
-    // compare new password with the ixisting one
-    const isSamePassword = await bcrypt.compare( newPassword,user.password!);
+    const isSamePassword = user.password
+      ? await bcrypt.compare(newPassword, user.password)
+      : false;
 
-if (isSamePassword) {
-  return next(
-    new ValidationError(
-      "New password cannot be the same as the old password!"
-    )
-  );
-}
+    if (isSamePassword) {
+      return next(
+        new ValidationError("New password cannot be the same as the old password!")
+      );
+    }
 
-// hash the new password
-const hashedPassword = await bcrypt.hash(newPassword, 10);
-await prisma.users.update({ where: { email },
-  data: {
-    password: hashedPassword,
-  },
-});
+    const hashedPassword = await bcrypt.hash(newPassword, 10);
+    await prisma.users.update({
+      where: { email },
+      data: { password: hashedPassword },
+    });
+    await revokeAccountRefreshSessions(user.id, "user");
+    clearAuthCookie(res, "access_token");
+    clearAuthCookie(res, "refresh_token");
 
-res.status(200).json({message: "Password reset successfully!", });
+    return res.status(200).json({
+      success: true,
+      message: "Password reset successfully!",
+    });
   } catch (error) {
     next(error);
   }
@@ -2211,55 +2384,50 @@ res.status(200).json({message: "Password reset successfully!", });
 // register a new seller
 export const registerSeller = async ( req: Request, res: Response, next: NextFunction ) => {
   try {
-    validateRegistrationData(req.body, "seller");
-    const { name, email } = req.body;
+    const validationError = validateRegistrationData(req.body, "seller");
+    if (validationError) return next(validationError);
+    const { name, email, password, phone_number, country } = req.body;
+    const normalizedEmail = String(email).trim().toLowerCase();
 
-    const existingSeller = await prisma.users.findUnique({ where: { email } });
+    const existingSeller = await prisma.sellers.findUnique({ where: { email: normalizedEmail } });
     if (existingSeller) {
       return next(new ValidationError("Seller already exists with this email!"));
     }
-
-    await checkOtpRestrictions(email);
-    await trackOtpRequests(email);
-    await sendOtp(name, email);
-
-    res.status(200).json(
-    { message: "OTP sent to email. Please verify your account." });
-  } catch (error) {
-    next(error);
-  }
-};
-
-// verify seller with OTP
-export const verifySeller = async ( req: Request, res: Response, next: NextFunction ) => {
-  try {
-    const { email, otp, password, name, phone_number, country } = req.body;
-
-    if (!email || !otp || !password || !name || !phone_number || !country) {
-    return next(new ValidationError("All fields are required!"));
-    }
-
-    const existingSeller = await prisma.sellers.findUnique({
-    where: { email },
+    const hashedPassword = await bcrypt.hash(password, 10);
+    const seller = await prisma.sellers.create({
+      data: {
+        name: String(name).trim(),
+        email: normalizedEmail,
+        password: hashedPassword,
+        country: String(country).trim(),
+        phone_number: String(phone_number).trim(),
+      },
     });
-
-   if (existingSeller)
-   return next(
-   new ValidationError("Seller already exists with this email!")
-  );
-
-  await verifyOtp(email, otp);
-
-  const hashedPassword = await bcrypt.hash(password, 10);
-
-  const seller = await prisma.sellers.create({
-  data: { name, email, password: hashedPassword, country, phone_number,},});
-
-res.status(201).json({
-  seller,
-  message: "Seller registered successfully!",
-  });
-
+    clearAuthCookie(res, "seller-access-token");
+    clearAuthCookie(res, "seller-refresh-token");
+    const refreshSession = await createRefreshSession(seller.id, "seller");
+    const accessToken = jwt.sign(
+      { id: seller.id, role: "seller" },
+      process.env.ACCESS_TOKEN_SECRET as string,
+      { expiresIn: "15m" }
+    );
+    const refreshTokenValue = jwt.sign(
+      {
+        id: seller.id,
+        role: "seller",
+        familyId: refreshSession.familyId,
+        jti: refreshSession.tokenId,
+      },
+      process.env.REFRESH_TOKEN_SECRET as string,
+      { expiresIn: "7d" }
+    );
+    setCookie(res, "seller-refresh-token", refreshTokenValue);
+    setCookie(res, "seller-access-token", accessToken);
+    return res.status(201).json({
+      success: true,
+      message: "Seller registered successfully!",
+      seller: { id: seller.id, name: seller.name, email: seller.email, role: "seller" },
+    });
   } catch (error) {
     next(error);
   }
@@ -2483,11 +2651,14 @@ export const sellerLogin = async ( req: Request, res: Response, next: NextFuncti
       }
     );
 
-// Generate refersh token
+      const refreshSession = await createRefreshSession(seller.id, "seller");
+// Generate refresh token
       const refershToken = jwt.sign(
       {
         id: seller.id,
         role: "seller",
+        familyId: refreshSession.familyId,
+        jti: refreshSession.tokenId,
       },
       process.env.REFRESH_TOKEN_SECRET as string,
       {
@@ -2558,10 +2729,13 @@ export const loginAdmin = async ( req: Request, res: Response, next: NextFunctio
       }
     );
 
+    const refreshSession = await createRefreshSession(admin.id, "admin");
     const refreshToken = jwt.sign(
       {
         id: admin.id,
         role: "admin",
+        familyId: refreshSession.familyId,
+        jti: refreshSession.tokenId,
       },
       process.env.REFRESH_TOKEN_SECRET as string,
       {
@@ -2587,6 +2761,14 @@ export const loginAdmin = async ( req: Request, res: Response, next: NextFunctio
 
 export const logoutUser = async ( req: Request, res: Response, next: NextFunction ) => {
   try {
+    const refreshTokenValue =
+      (req as any).cookies?.refresh_token || (req as any).cookies?.["refresh-token"];
+    if (refreshTokenValue) {
+      try {
+        const payload = jwt.verify(refreshTokenValue, process.env.REFRESH_TOKEN_SECRET as string) as any;
+        if (payload.familyId) await revokeRefreshFamily(payload.familyId);
+      } catch {}
+    }
     clearAuthCookie(res, "access_token");
     clearAuthCookie(res, "refresh_token");
 
@@ -2609,6 +2791,13 @@ export const logoutUser = async ( req: Request, res: Response, next: NextFunctio
 
 export const logoutSeller = async ( req: Request, res: Response, next: NextFunction ) => {
   try {
+    const refreshTokenValue = (req as any).cookies?.["seller-refresh-token"];
+    if (refreshTokenValue) {
+      try {
+        const payload = jwt.verify(refreshTokenValue, process.env.REFRESH_TOKEN_SECRET as string) as any;
+        if (payload.familyId) await revokeRefreshFamily(payload.familyId);
+      } catch {}
+    }
     clearAuthCookie(res, "seller-access-token");
     clearAuthCookie(res, "seller-refresh-token");
 
@@ -2631,6 +2820,13 @@ export const logoutSeller = async ( req: Request, res: Response, next: NextFunct
 
 export const logoutAdmin = async ( req: Request, res: Response, next: NextFunction ) => {
   try {
+    const refreshTokenValue = (req as any).cookies?.["admin-refresh-token"];
+    if (refreshTokenValue) {
+      try {
+        const payload = jwt.verify(refreshTokenValue, process.env.REFRESH_TOKEN_SECRET as string) as any;
+        if (payload.familyId) await revokeRefreshFamily(payload.familyId);
+      } catch {}
+    }
     clearAuthCookie(res, "admin-access-token");
     clearAuthCookie(res, "admin-refresh-token");
 
@@ -2710,7 +2906,7 @@ export const getAdminDashboard = async (
   }
 };
 
-const formatAdminCollectionDate = (value?: Date | string) => {
+const formatAdminCollectionDate = (value?: Date | string | null) => {
   const date = value ? new Date(value) : null;
 
   if (!date || Number.isNaN(date.getTime())) {
@@ -3121,6 +3317,33 @@ export const updateSellerSettings = async ( req: any, res: Response, next: NextF
 
     if (customDomains) {
       updateData.customDomains = customDomains;
+    }
+
+    if (shopId && req.body?.shopTopBanner && typeof req.body.shopTopBanner === "object") {
+      const topBanner = req.body.shopTopBanner;
+      const shopBannerUpdate: Record<string, unknown> = {};
+      if (typeof topBanner.imageUrl === "string") {
+        shopBannerUpdate.topBannerImageUrl = topBanner.imageUrl.trim().slice(0, 1000);
+      }
+      if (typeof topBanner.headline === "string") {
+        shopBannerUpdate.topBannerHeadline = topBanner.headline.trim().slice(0, 180);
+      }
+      if (typeof topBanner.badge === "string") {
+        shopBannerUpdate.topBannerBadge = topBanner.badge.trim().slice(0, 60);
+      }
+      if (typeof topBanner.ctaLink === "string") {
+        shopBannerUpdate.topBannerCtaLink = topBanner.ctaLink.trim().slice(0, 500);
+      }
+      if (topBanner.active !== undefined) {
+        shopBannerUpdate.topBannerActive =
+          topBanner.active === true || topBanner.active === "true";
+      }
+      if (Object.keys(shopBannerUpdate).length) {
+        await prisma.shops.update({
+          where: { id: shopId },
+          data: shopBannerUpdate,
+        });
+      }
     }
 
     const settings = await prisma.seller_settings.upsert({

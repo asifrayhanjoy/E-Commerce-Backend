@@ -6,9 +6,11 @@ import type { AuthoritativeTotals, PaymentMethod } from "../types/payment.types"
 import {
   isDemoPaymentLockEnabled,
   isDemoCredentialValue,
+  isPrismaDataConversionError,
   paymentRedis,
   writePaymentAudit,
 } from "../utils/paymentSecurity";
+import { recordDomainEvent } from "../../../E-Commerce-BG/src/utils/domainEvents";
 
 const prisma = new PrismaClient();
 const redis = paymentRedis;
@@ -16,6 +18,20 @@ const redis = paymentRedis;
 const money = (value: number) => Number(value.toFixed(2));
 const PLATFORM_FEE_PERCENTAGE = 10;
 const CHECKOUT_SESSION_TTL_SECONDS = 10 * 60;
+const siteConfigSelect = {
+  id: true,
+  stripeEnabled: true,
+  bkashEnabled: true,
+  nagadEnabled: true,
+  bankTransferEnabled: true,
+  paymentDemoLock: true,
+  usdToBdtRate: true,
+  platformCommissionPercentage: true,
+  apiMode: true,
+  officialBkashNumber: true,
+  officialNagadNumber: true,
+  companyBankDetails: true,
+} as const;
 const PAYMENT_METHODS = [
   "STRIPE_CARD",
   "BANK_TRANSFER",
@@ -30,8 +46,20 @@ class PaymentValidationError extends Error {
   }
 }
 
+const readSiteConfig = async () => {
+  try {
+    return await prisma.site_config.findFirst({ select: siteConfigSelect });
+  } catch (error) {
+    if (!isPrismaDataConversionError(error)) throw error;
+    console.warn(
+      "Unable to decode legacy site_config data; using safe payment defaults."
+    );
+    return null;
+  }
+};
+
 const getSiteConfig = async () => {
-  const config = await (prisma as any).site_config.findFirst();
+  const config = await readSiteConfig();
   const environmentBankDetails = {
     bankName: process.env.BANK_TRANSFER_BANK_NAME || "",
     accountHolderName: process.env.BANK_TRANSFER_ACCOUNT_NAME || "",
@@ -117,7 +145,59 @@ export const calculateAuthoritativeTotals = async (
       (quantityByProduct.get(product.id) || 0) + quantity
     );
 
-    const salePrice = Number(product.sale_price);
+    const selectedOptions =
+      item.selectedOptions &&
+      typeof item.selectedOptions === "object" &&
+      !Array.isArray(item.selectedOptions)
+        ? item.selectedOptions as Record<string, unknown>
+        : {};
+    const requestedPlanName =
+      typeof selectedOptions.pricingPlanName === "string"
+        ? selectedOptions.pricingPlanName.trim()
+        : "";
+    const requestedSize =
+      typeof selectedOptions.size === "string"
+        ? selectedOptions.size.trim()
+        : "";
+    const plans = Array.isArray(product.pricingPlans)
+      ? product.pricingPlans
+      : [];
+    const selectedPlan = requestedPlanName
+      ? plans.find(
+          (plan) =>
+            plan &&
+            typeof plan === "object" &&
+            !Array.isArray(plan) &&
+            (plan as Record<string, unknown>).name === requestedPlanName
+        )
+      : undefined;
+    if (requestedPlanName && !selectedPlan) {
+      throw new PaymentValidationError(
+        `The selected option for ${product.title} is unavailable.`
+      );
+    }
+    if (
+      selectedPlan &&
+      (selectedPlan as Record<string, unknown>).inStock === false
+    ) {
+      throw new PaymentValidationError(
+        `The selected option for ${product.title} is out of stock.`
+      );
+    }
+    if (
+      requestedSize &&
+      Array.isArray(product.sizes) &&
+      product.sizes.length > 0 &&
+      !product.sizes.includes(requestedSize)
+    ) {
+      throw new PaymentValidationError(
+        `The selected size for ${product.title} is unavailable.`
+      );
+    }
+
+    const salePrice = selectedPlan
+      ? Number((selectedPlan as Record<string, unknown>).price)
+      : Number(product.sale_price);
     if (!Number.isFinite(salePrice) || salePrice <= 0) {
       throw new PaymentValidationError(`Product ${product.title} has an invalid price.`);
     }
@@ -129,12 +209,10 @@ export const calculateAuthoritativeTotals = async (
       title: product.title,
       quantity,
       sale_price: salePrice,
-      selectedOptions:
-        item.selectedOptions &&
-        typeof item.selectedOptions === "object" &&
-        !Array.isArray(item.selectedOptions)
-          ? item.selectedOptions
-          : {},
+      selectedOptions: {
+        ...(requestedPlanName ? { pricingPlanName: requestedPlanName } : {}),
+        ...(requestedSize ? { size: requestedSize } : {}),
+      },
     });
   }
 
@@ -232,6 +310,120 @@ const ensureMethodEnabled = (
 const getRequestIp = (req: Request) =>
   req.ip || req.socket.remoteAddress || "";
 
+const assessCheckoutRisk = async (input: {
+  userId: string;
+  ipAddress: string;
+  currency: string;
+  orderValue: number;
+  checkoutSessionId: string;
+  hasCoupon: boolean;
+}) => {
+  const now = new Date();
+  const userVelocitySince = new Date(now.getTime() - 10 * 60 * 1000);
+  const ipVelocitySince = new Date(now.getTime() - 15 * 60 * 1000);
+  const couponSince = new Date(now.getTime() - 30 * 60 * 1000);
+  const historySince = new Date(now.getTime() - 90 * 24 * 60 * 60 * 1000);
+  const [user, recentUserAttempts, recentIpAttempts, recentCouponAttempts, priorOrders] =
+    await Promise.all([
+      prisma.users.findUnique({
+        where: { id: input.userId },
+        select: { createdAt: true, emailVerifiedAt: true },
+      }),
+      (prisma as any).risk_assessments.findMany({
+        where: { userId: input.userId, createdAt: { gte: userVelocitySince } },
+        select: { id: true },
+        take: 10,
+      }),
+      input.ipAddress
+        ? (prisma as any).risk_assessments.findMany({
+            where: { ipAddress: input.ipAddress, createdAt: { gte: ipVelocitySince } },
+            select: { id: true },
+            take: 20,
+          })
+        : Promise.resolve([]),
+      input.hasCoupon
+        ? (prisma as any).risk_assessments.findMany({
+            where: {
+              userId: input.userId,
+              createdAt: { gte: couponSince },
+              triggeredRules: { has: "coupon_attempt" },
+            },
+            select: { id: true },
+            take: 10,
+          })
+        : Promise.resolve([]),
+      prisma.orders.findMany({
+        where: {
+          userId: input.userId,
+          currency: input.currency,
+          createdAt: { gte: historySince },
+        },
+        select: { totalAmount: true },
+        take: 20,
+        orderBy: { createdAt: "desc" },
+      }),
+    ]);
+
+  let score = 0;
+  const triggeredRules: string[] = [];
+  if (recentUserAttempts.length >= 3) {
+    score += 35;
+    triggeredRules.push("user_checkout_velocity");
+  }
+  if (recentIpAttempts.length >= 5) {
+    score += 40;
+    triggeredRules.push("ip_checkout_velocity");
+  }
+  if (input.hasCoupon) {
+    triggeredRules.push("coupon_attempt");
+    if (recentCouponAttempts.length >= 3) {
+      score += 25;
+      triggeredRules.push("repeated_coupon_attempts");
+    }
+  }
+  const historicalValues = priorOrders
+    .map((order) => Number(order.totalAmount))
+    .filter((amount) => Number.isFinite(amount) && amount > 0);
+  if (historicalValues.length >= 3) {
+    const average = historicalValues.reduce((sum, amount) => sum + amount, 0) /
+      historicalValues.length;
+    if (input.orderValue > Math.max(average * 3, average + 500)) {
+      score += 30;
+      triggeredRules.push("unusual_order_value_spike");
+    }
+  }
+  if (!user?.emailVerifiedAt) {
+    score += 10;
+    triggeredRules.push("account_email_unverified");
+  }
+  if (
+    user?.createdAt &&
+    now.getTime() - user.createdAt.getTime() < 24 * 60 * 60 * 1000
+  ) {
+    score += 10;
+    triggeredRules.push("new_account");
+  }
+
+  score = Math.min(score, 100);
+  const riskLevel = score >= 60 ? "HIGH" : score >= 30 ? "MEDIUM" : "LOW";
+  const decision = score >= 90 ? "BLOCK" : score >= 60 ? "REVIEW" : "ALLOW";
+  await (prisma as any).risk_assessments.create({
+    data: {
+      userId: input.userId,
+      checkoutSessionId: input.checkoutSessionId,
+      ipAddress: input.ipAddress || null,
+      currency: input.currency,
+      orderValue: input.orderValue,
+      riskScore: score,
+      riskLevel,
+      triggeredRules,
+      decision,
+    },
+  });
+
+  return { riskScore: score, riskLevel, decision, triggeredRules };
+};
+
 const respondWithPaymentValidationError = async (
   error: unknown,
   req: Request & { user?: { id?: string } },
@@ -327,6 +519,73 @@ export const prepareCheckout = async (
 
     const checkoutSessionId = crypto.randomUUID();
     const totals = convertTotals(authoritative, conversionRate);
+    let riskAssessment: Awaited<ReturnType<typeof assessCheckoutRisk>> | null = null;
+    try {
+      riskAssessment = await assessCheckoutRisk({
+        userId: req.user.id,
+        ipAddress: getRequestIp(req),
+        currency,
+        orderValue: totals.totalAmount,
+        checkoutSessionId,
+        hasCoupon: Boolean(couponCode?.trim()),
+      });
+    } catch (error) {
+      console.error("Checkout risk assessment failed; allowing checkout to continue.", {
+        errorName: error instanceof Error ? error.name : "UnknownError",
+      });
+      try {
+        await writePaymentAudit({
+          userId: req.user.id,
+          checkoutSessionId,
+          gateway: method,
+          paymentMethod: method,
+          currency,
+          totalAmount: totals.totalAmount,
+          ipAddress: getRequestIp(req),
+          action: "CHECKOUT_RISK_ASSESSMENT",
+          status: "FAILED",
+          reason: "risk_assessment_unavailable_checkout_allowed",
+          endpoint: req.originalUrl,
+        });
+      } catch (auditError) {
+        console.error("Checkout risk failure audit could not be persisted.", {
+          errorName: auditError instanceof Error ? auditError.name : "UnknownError",
+        });
+      }
+    }
+    if (riskAssessment?.decision === "BLOCK") {
+      await writePaymentAudit({
+        userId: req.user.id,
+        checkoutSessionId,
+        gateway: method,
+        paymentMethod: method,
+        currency,
+        totalAmount: totals.totalAmount,
+        ipAddress: getRequestIp(req),
+        action: "CHECKOUT_RISK_ASSESSMENT",
+        status: "BLOCKED",
+        reason: "high_checkout_risk_score",
+        endpoint: req.originalUrl,
+      });
+      return res.status(429).json({
+        success: false,
+        code: "CHECKOUT_RISK_BLOCKED",
+        message: "We could not continue this checkout. Please contact support.",
+        riskAssessment: riskAssessment || { status: "UNAVAILABLE" },
+      });
+    }
+    await recordDomainEvent(prisma, {
+      eventType: "checkout.attempted",
+      aggregateType: "checkout",
+      aggregateId: checkoutSessionId,
+      payload: {
+        checkoutSessionId,
+        userId: req.user.id,
+        paymentMethod: method,
+        currency,
+        totalAmount: totals.totalAmount,
+      },
+    });
     await redis.set(
       `checkout-session:${checkoutSessionId}`,
       {
@@ -371,6 +630,7 @@ export const prepareCheckout = async (
         stockVerified: true,
         sessionIntegrityVerified: true,
       },
+      riskAssessment: riskAssessment || { status: "UNAVAILABLE" },
       ...(method === "BKASH"
         ? { merchantNumber: config.officialBkashNumber }
         : {}),
@@ -953,6 +1213,21 @@ const createPaidOrders = async (
       }
     }
   }
+  if (created[0]?.id && session.checkoutSessionId) {
+    try {
+      await (prisma as any).risk_assessments.updateMany({
+        where: {
+          checkoutSessionId: session.checkoutSessionId,
+          userId: session.userId,
+        },
+        data: { orderId: created[0].id },
+      });
+    } catch (error) {
+      console.error("Order risk assessment could not be linked to the paid order.", {
+        errorName: error instanceof Error ? error.name : "UnknownError",
+      });
+    }
+  }
   return created;
 };
 
@@ -1273,19 +1548,25 @@ export const deleteSellerPayoutMethod = async (req: any, res: Response, next: Ne
 
 export const getSellerEarningsSummary = async (req: any, res: Response) => {
   const shopId = req.seller?.shop?.id || req.seller?.shopId;
+  const sellerId = req.seller.id;
   if (!shopId) return res.status(400).json({ message: "Seller shop is required." });
-  const paidOrders = await (prisma as any).orders.findMany({ where: { shopId, paymentStatus: "PAID" } });
-  const grossSales = paidOrders.reduce((sum: number, order: any) => sum + Number(order.totalAmount || 0), 0);
-  const platformFees = paidOrders.reduce((sum: number, order: any) => sum + Number(order.platformFeeAmount || grossSales * 0.1), 0);
-  const requests = await (prisma as any).payout_requests.findMany({ where: { sellerId: req.seller.id } });
-  const withdrawn = requests.filter((request: any) => request.status === "PAID").reduce((sum: number, request: any) => sum + Number(request.amount), 0);
-  const pendingWithdrawals = requests.filter((request: any) => request.status === "PENDING" || request.status === "APPROVED").reduce((sum: number, request: any) => sum + Number(request.amount), 0);
+
+  const entries = await (prisma as any).seller_ledger_entries.findMany({
+    where: { shopId, sellerId },
+  });
+
+  const availableBalance = entries
+    .filter((e: any) => e.status === "AVAILABLE")
+    .reduce((sum: number, e: any) => sum + (e.entryType === "ORDER_CREDIT" ? e.netAmount : -e.netAmount), 0);
+
+  const pendingClearance = entries
+    .filter((e: any) => e.status === "PENDING")
+    .reduce((sum: number, e: any) => sum + (e.entryType === "ORDER_CREDIT" ? e.netAmount : 0), 0);
+
   res.json({
-    grossSales: money(grossSales),
-    platformFees: money(platformFees),
-    netAvailableBalance: money(grossSales - platformFees - withdrawn - pendingWithdrawals),
-    pendingClearance: money(pendingWithdrawals),
-    payoutHistory: requests,
+    netAvailableBalance: money(availableBalance),
+    pendingClearance: money(pendingClearance),
+    ledgerHistory: entries,
   });
 };
 
@@ -1298,13 +1579,10 @@ export const createSellerPayoutRequest = async (req: any, res: Response, next: N
     if (!shopId) throw new PaymentValidationError("Seller shop is required.");
     const method = String(req.body.method || "").toUpperCase() as "STRIPE" | "BKASH" | "NAGAD" | "BANK_TRANSFER";
     if (!["STRIPE", "BKASH", "NAGAD", "BANK_TRANSFER"].includes(method)) throw new PaymentValidationError("Payout method is invalid.");
+
     const destination = req.body.payoutMethodId
       ? await (prisma as any).seller_payout_methods.findFirst({
-          where: {
-            id: req.body.payoutMethodId,
-            sellerId,
-            method,
-          },
+          where: { id: req.body.payoutMethodId, sellerId, method },
         })
       : await (prisma as any).seller_payout_methods.findFirst({
           where: { sellerId, method, isDefault: true },
@@ -1313,45 +1591,66 @@ export const createSellerPayoutRequest = async (req: any, res: Response, next: N
       throw new PaymentValidationError(`Configure a ${method} payout destination first.`);
     }
 
-    const paidOrders = await (prisma as any).orders.findMany({ where: { shopId, paymentStatus: "PAID", currency: "USD" } });
-    const netSales = paidOrders.reduce((sum: number, order: any) => sum + Number(order.sellerNetAmount || order.totalAmount * 0.9), 0);
-    const requests = await (prisma as any).payout_requests.findMany({ where: { sellerId, status: { in: ["PENDING", "APPROVED", "PAID"] } } });
-    const reserved = requests.reduce((sum: number, request: any) => sum + Number(request.amount), 0);
-    if (amount > money(netSales - reserved)) throw new PaymentValidationError("Payout amount exceeds available balance.");
-
-    const payout = await (prisma as any).payout_requests.create({
-      data: {
-        sellerId,
-        shopId,
-        amount,
-        currency: "USD",
-        method,
-        accountSnapshot: {
-          method,
-          maskedPaymentIdentifier: destination.maskedPaymentIdentifier,
-          bankName: destination.bankName,
-          accountHolderName: destination.accountHolderName,
-        },
-        status: "PENDING",
-      },
+    const entries = await (prisma as any).seller_ledger_entries.findMany({
+      where: { shopId, sellerId },
     });
+    const availableBalance = entries
+      .filter((e: any) => e.status === "AVAILABLE")
+      .reduce((sum: number, e: any) => sum + (e.entryType === "ORDER_CREDIT" ? e.netAmount : -e.netAmount), 0);
+
+    if (amount > money(availableBalance)) throw new PaymentValidationError("Payout amount exceeds available balance.");
+
+    const payout = await (prisma as any).$transaction(async (tx: any) => {
+      const p = await tx.payout_requests.create({
+        data: {
+          sellerId,
+          shopId,
+          amount,
+          currency: "BDT",
+          method,
+          accountSnapshot: {
+            method,
+            maskedPaymentIdentifier: destination.maskedPaymentIdentifier,
+            bankName: destination.bankName,
+            accountHolderName: destination.accountHolderName,
+          },
+          status: "REQUESTED",
+        },
+      });
+
+      await tx.seller_ledger_entries.create({
+        data: {
+          shopId,
+          sellerId,
+          orderId: null,
+          payoutRequestId: p.id,
+          entryType: "PAYOUT_DEBIT",
+          grossAmount: amount,
+          netAmount: amount,
+          status: "PENDING",
+          description: `Payout Request #${p.id}`,
+        },
+      });
+      return p;
+    });
+
     await writePaymentAudit({
       userId: sellerId,
       gateway: method,
       action: "SELLER_PAYOUT_REQUEST_CREATED",
       ipAddress: getRequestIp(req),
       status: "PASSED",
-      currency: "USD",
+      currency: "BDT",
       totalAmount: amount,
       maskedPaymentIdentifier: destination.maskedPaymentIdentifier,
-      reason: "payout_request_queued_without_disbursement",
+      reason: "payout_request_queued_and_ledger_debit_reserved",
       endpoint: req.originalUrl,
       userRole: "Seller",
     });
+
     res.status(201).json({
       payout,
-      demoLocked: isDemoPaymentLockEnabled((await getSiteConfig()).paymentDemoLock),
-      message: "Payout request queued. No funds are disbursed in Demo Mode.",
+      message: "Payout request queued.",
     });
   } catch (error) {
     next(error);
@@ -1514,24 +1813,71 @@ export const verifyAdminPayment = async (req: any, res: Response, next: NextFunc
     }
 
     if (decision === "REJECT") {
-      const rejected = await (prisma as any).orders.update({
-        where: { id: orderId },
-        data: { paymentStatus: "FAILED", verifiedByAdminId: req.admin?.id || null, verifiedAt: new Date() },
+      const rejected = await prisma.$transaction(async (tx) => {
+        const updatedOrder = await tx.orders.update({
+          where: { id: orderId },
+          data: {
+            paymentStatus: "FAILED",
+            verifiedByAdminId: req.admin?.id || null,
+            verifiedAt: new Date(),
+          },
+        });
+        await recordDomainEvent(tx, {
+          eventType: "order.status_changed",
+          aggregateType: "order",
+          aggregateId: updatedOrder.id,
+          payload: {
+            orderId: updatedOrder.id,
+            userId: updatedOrder.userId,
+            fromStatus: order.paymentStatus,
+            toStatus: updatedOrder.paymentStatus,
+            actorId: req.admin?.id || "admin",
+            actorRole: "admin",
+            statusKind: "payment",
+          },
+        });
+        return updatedOrder;
       });
       return res.json({ order: rejected });
     }
 
     const items: any[] = Array.isArray(order.cart) ? order.cart : [];
-    for (const item of items) {
-      const updated = await prisma.products.updateMany({
-        where: { id: item.id, stock: { gte: Number(item.quantity) } },
-        data: { stock: { decrement: Number(item.quantity) } },
+    const approved = await prisma.$transaction(async (tx) => {
+      for (const item of items) {
+        const quantity = Number(item.quantity);
+        const updated = await tx.products.updateMany({
+          where: { id: item.id, stock: { gte: quantity } },
+          data: { stock: { decrement: quantity } },
+        });
+        if (updated.count !== 1) {
+          throw new PaymentValidationError(
+            `Insufficient stock for ${item.title || item.id}.`
+          );
+        }
+      }
+      const updatedOrder = await tx.orders.update({
+        where: { id: orderId },
+        data: {
+          paymentStatus: "PAID",
+          verifiedByAdminId: req.admin?.id || null,
+          verifiedAt: new Date(),
+        },
       });
-      if (updated.count !== 1) throw new PaymentValidationError(`Insufficient stock for ${item.title || item.id}.`);
-    }
-    const approved = await (prisma as any).orders.update({
-      where: { id: orderId },
-      data: { paymentStatus: "PAID", verifiedByAdminId: req.admin?.id || null, verifiedAt: new Date() },
+      await recordDomainEvent(tx, {
+        eventType: "order.status_changed",
+        aggregateType: "order",
+        aggregateId: updatedOrder.id,
+        payload: {
+          orderId: updatedOrder.id,
+          userId: updatedOrder.userId,
+          fromStatus: order.paymentStatus,
+          toStatus: updatedOrder.paymentStatus,
+          actorId: req.admin?.id || "admin",
+          actorRole: "admin",
+          statusKind: "payment",
+        },
+      });
+      return updatedOrder;
     });
     res.json({ order: approved });
   } catch (error) {
@@ -1569,14 +1915,44 @@ export const updateAdminPayoutRequest = async (req: any, res: Response, next: Ne
       });
     }
     const status = decision === "REJECT" ? "REJECTED" : decision === "APPROVE" ? "APPROVED" : "PAID";
-    const payout = await (prisma as any).payout_requests.update({
-      where: { id: req.params.requestId },
-      data: {
-        status,
-        adminNote: req.body.adminNote || null,
-        transactionReference: req.body.transactionReference || null,
-        processedAt: status === "PAID" || status === "REJECTED" ? new Date() : null,
-      },
+    const payout = await (prisma as any).$transaction(async (tx: any) => {
+      const updatedPayout = await tx.payout_requests.update({
+        where: { id: req.params.requestId },
+        data: {
+          status,
+          adminNote: req.body.adminNote || null,
+          transactionReference: req.body.transactionReference || null,
+          processedAt: status === "PAID" || status === "REJECTED" ? new Date() : null,
+        },
+      });
+
+      if (status === "PAID") {
+        // Promote PAYOUT_DEBIT from PENDING to PAID_OUT
+        await tx.seller_ledger_entries.updateMany({
+          where: {
+            payoutRequestId: updatedPayout.id,
+            entryType: "PAYOUT_DEBIT",
+          },
+          data: {
+            status: "PAID_OUT",
+            description: `Payout Request #${updatedPayout.id} - Disbursed & Settled`,
+          },
+        });
+      } else if (status === "REJECTED") {
+        // Reverse/cancel the PAYOUT_DEBIT if rejected
+        await tx.seller_ledger_entries.updateMany({
+          where: {
+            payoutRequestId: updatedPayout.id,
+            entryType: "PAYOUT_DEBIT",
+          },
+          data: {
+            status: "REVERSED",
+            description: `Payout Request #${updatedPayout.id} - Rejected & Refunded to balance`,
+          },
+        });
+      }
+
+      return updatedPayout;
     });
     res.json({ payout });
   } catch (error) {
@@ -1618,10 +1994,19 @@ export const updateAdminPaymentSettings = async (req: Request, res: Response, ne
     };
     if (!Number.isFinite(data.usdToBdtRate) || data.usdToBdtRate <= 0) throw new PaymentValidationError("USD-BDT rate is invalid.");
     if (data.platformCommissionPercentage < 0 || data.platformCommissionPercentage > 100) throw new PaymentValidationError("Commission percentage is invalid.");
-    const existing = await (prisma as any).site_config.findFirst();
+    const existing = await (prisma as any).site_config.findFirst({
+      select: { id: true },
+    });
     const settings = existing
-      ? await (prisma as any).site_config.update({ where: { id: existing.id }, data })
-      : await (prisma as any).site_config.create({ data: { categories: [], subCategories: {}, ...data } });
+      ? await (prisma as any).site_config.update({
+          where: { id: existing.id },
+          data,
+          select: siteConfigSelect,
+        })
+      : await (prisma as any).site_config.create({
+          data: { categories: [], subCategories: {}, ...data },
+          select: siteConfigSelect,
+        });
     await writePaymentAudit({
       userId: (req as any).admin?.id,
       gateway: "ADMIN",

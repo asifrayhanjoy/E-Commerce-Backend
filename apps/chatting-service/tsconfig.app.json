@@ -8,5 +8,10 @@
   },
   "include": ["src/**/*.ts",
   "../../packages/**/*.ts"],
-  "exclude": []
+  "exclude": [],
+  "references": [
+    {
+      "path": "../E-Commerce-BG/tsconfig.app.json"
+    }
+  ]
 }

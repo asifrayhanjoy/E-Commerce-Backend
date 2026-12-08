@@ -8,6 +8,20 @@ export const isDemoCredentialValue = (value: string) =>
   /(?:demo|fake|placeholder|sandbox|example|change[-_ ]?me)/i.test(value) ||
   /^sk_test_/i.test(value);
 
+export const isPrismaDataConversionError = (error: unknown) => {
+  if (!(error instanceof Error)) return false;
+
+  const code =
+    "code" in error && typeof error.code === "string" ? error.code : undefined;
+  return (
+    code === "P2023" ||
+    code === "P2032" ||
+    /error converting field|inconsistent column data|conversion failed/i.test(
+      error.message
+    )
+  );
+};
+
 const usesDemoPaymentCredentials = () =>
   [
     process.env.STRIPE_SECRET_KEY,

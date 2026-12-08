@@ -36,6 +36,7 @@ import {
   verifyAdminPayment,
   verifyNagadPayment,
 } from "../controllers/payment.controller";
+import idempotency from "../middleware/idempotency";
 
 const router: Router = express.Router();
 
@@ -53,8 +54,8 @@ router.put("/verify-coupon", isAuthenticated, verifyCouponCode)
 router.put("/change-password", isAuthenticated, changeUserPassword)
 
 router.get("/payments/methods", isAuthenticated, isCustomer, getPaymentMethods);
-router.post("/payments/prepare-checkout", isAuthenticated, isCustomer, paymentRateLimit("prepare", 8), prepareCheckout);
-router.post("/payments/execute", isAuthenticated, isCustomer, paymentRateLimit("execute", 5), executePayment);
+router.post("/payments/prepare-checkout", isAuthenticated, isCustomer, paymentRateLimit("prepare", 8), idempotency(), prepareCheckout);
+router.post("/payments/execute", isAuthenticated, isCustomer, paymentRateLimit("execute", 5), idempotency(), executePayment);
 router.get("/payments/cards", isAuthenticated, isCustomer, getCustomerDemoCards);
 router.post("/payments/cards", isAuthenticated, isCustomer, paymentRateLimit("card-add", 5), addCustomerDemoCard);
 router.delete("/payments/cards/:cardId", isAuthenticated, isCustomer, paymentRateLimit("card-remove", 5), deleteCustomerDemoCard);

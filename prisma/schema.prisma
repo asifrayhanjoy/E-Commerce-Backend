@@ -11,6 +11,7 @@ model users {
   id          String        @id @default(auto()) @map("_id") @db.ObjectId
   name        String
   email       String        @unique
+  emailVerifiedAt DateTime?
   password    String?
   following   String[]      @default([])
   avatar      images[]
@@ -18,10 +19,13 @@ model users {
   updatedAt   DateTime      @updatedAt
   imagesId    String?       @db.ObjectId
   shopReviews shopReviews[]
+  productReviews productReviews[]
   addresses   user_addresses[]
   orders      orders[]
   conversations conversations[] @relation("BuyerConversations")
   chatMessages  messages[]      @relation("UserChatMessages")
+
+  @@index([createdAt])
 }
 
 model user_addresses {
@@ -65,6 +69,25 @@ model shopReviews {
   shops     shops?   @relation(fields: [shopsId], references: [id])
 }
 
+model productReviews {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  productId String   @db.ObjectId
+  product   products @relation(fields: [productId], references: [id])
+  userId    String   @db.ObjectId
+  user      users    @relation(fields: [userId], references: [id])
+  rating    Float
+  comment   String
+  verifiedPurchase Boolean @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([productId])
+  @@index([userId])
+  @@unique([productId, userId])
+  @@index([productId, createdAt])
+  @@index([userId, createdAt])
+}
+
 model shops {
   id            String        @id @default(auto()) @map("_id") @db.ObjectId
   name          String
@@ -74,6 +97,11 @@ model shops {
   profileImage  String?
   coverImage    String?
   coverBanner   String?
+  topBannerImageUrl String?
+  topBannerHeadline String?
+  topBannerBadge    String?
+  topBannerCtaLink  String?
+  topBannerActive   Boolean @default(false)
   galleryImages String[]      @default([])
   address       String
   opening_hours String?
@@ -87,8 +115,8 @@ model shops {
   sellers       sellers       @relation(fields: [sellerId], references: [id])
   products      products[]
   orders        orders[]
-  createdAt     DateTime      @default(now())
-  updatedAt     DateTime      @updatedAt
+  createdAt     DateTime?     @default(now())
+  updatedAt     DateTime?     @updatedAt
 }
 
 model sellers {
@@ -100,8 +128,8 @@ model sellers {
   password     String
   stripeId     String?
   shop         shops?
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  createdAt    DateTime? @default(now())
+  updatedAt    DateTime? @updatedAt
   shopId       String?  @db.ObjectId
   shopsId      String?  @db.ObjectId
   conversations conversations[] @relation("SellerConversations")
@@ -114,8 +142,8 @@ model admins {
   email       String    @unique
   password    String
   lastLoginAt DateTime?
-  createdAt   DateTime  @default(now())
-  updatedAt   DateTime  @updatedAt
+  createdAt   DateTime? @default(now())
+  updatedAt   DateTime? @updatedAt
 }
 
 model seller_settings {
@@ -172,10 +200,10 @@ model payout_requests {
   sellerId             String            @db.ObjectId
   shopId               String            @db.ObjectId
   amount               Float
-  currency             String
+  currency             String            @default("BDT")
   method               PayoutMethod
   accountSnapshot      Json
-  status               PayoutStatus      @default(PENDING)
+  status               PayoutStatus      @default(REQUESTED)
   adminNote            String?
   transactionReference String?
   processedAt          DateTime?
@@ -185,6 +213,43 @@ model payout_requests {
   @@index([sellerId])
   @@index([shopId])
   @@index([status])
+  @@index([shopId, status])
+}
+
+model seller_ledger_entries {
+  id            String              @id @default(auto()) @map("_id") @db.ObjectId
+  shopId        String              @db.ObjectId
+  sellerId      String              @db.ObjectId
+  orderId       String?             @db.ObjectId
+  payoutRequestId String?           @db.ObjectId
+  entryType     LedgerEntryType
+  grossAmount   Float               @default(0)
+  platformFee   Float               @default(0)
+  netAmount     Float               @default(0)
+  currency      String              @default("BDT")
+  status        LedgerEntryStatus   @default(PENDING)
+  description   String?
+  createdAt     DateTime            @default(now())
+  updatedAt     DateTime            @updatedAt
+
+  @@index([shopId, createdAt])
+  @@index([sellerId, createdAt])
+  @@index([orderId])
+  @@index([status, createdAt])
+}
+
+enum LedgerEntryType {
+  ORDER_CREDIT
+  PLATFORM_FEE
+  REFUND_DEBIT
+  PAYOUT_DEBIT
+}
+
+enum LedgerEntryStatus {
+  PENDING
+  AVAILABLE
+  PAID_OUT
+  REVERSED
 }
 
 model activity_logs {
@@ -213,12 +278,48 @@ model activity_logs {
   @@index([createdAt])
 }
 
+enum DomainEventStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  DEAD_LETTER
+}
+
+model domain_events {
+  id            String           @id @default(auto()) @map("_id") @db.ObjectId
+  eventType     String
+  aggregateType String
+  aggregateId   String
+  payload       Json
+  status        DomainEventStatus @default(PENDING)
+  attempts      Int               @default(0)
+  maxAttempts   Int               @default(8)
+  nextRetryAt   DateTime          @default(now())
+  lastError     String?
+  createdAt     DateTime          @default(now())
+  updatedAt     DateTime          @updatedAt
+
+  @@index([status, nextRetryAt])
+  @@index([eventType, createdAt])
+}
+
 model site_config {
   id            String   @id @default(auto()) @map("_id") @db.ObjectId
   categories    String[]
   subCategories Json
   logoUrl       String?
   bannerUrl     String?
+  topBannerImageUrl String?
+  topBannerHeadline String?
+  topBannerBadge    String?
+  topBannerCtaLink  String?
+  topBannerActive   Boolean @default(false)
+  welcomePopupTitle String?
+  welcomePopupOfferBadge String?
+  welcomePopupImageUrl String?
+  welcomePopupCtaLink String?
+  welcomePopupActive Boolean @default(true)
+  showcaseImages String[] @default([])
   stripeEnabled Boolean @default(true)
   bkashEnabled  Boolean @default(true)
   nagadEnabled  Boolean @default(true)
@@ -230,8 +331,8 @@ model site_config {
   officialBkashNumber String?
   officialNagadNumber String?
   companyBankDetails Json?
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+  createdAt     DateTime? @default(now())
+  updatedAt     DateTime? @updatedAt
 }
 
 model discount_codes {
@@ -287,6 +388,62 @@ model orders {
   shippingAddressId String?  @db.ObjectId
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
+
+  idempotencyKey    String?  @unique
+  riskAssessments   risk_assessments[]
+
+  @@index([userId, createdAt])
+  @@index([shopId, createdAt])
+  @@index([paymentStatus, createdAt])
+  @@index([deliveryStatus, updatedAt])
+}
+
+enum RiskLevel {
+  LOW
+  MEDIUM
+  HIGH
+}
+
+enum RiskDecision {
+  ALLOW
+  REVIEW
+  BLOCK
+}
+
+model risk_assessments {
+  id                String       @id @default(auto()) @map("_id") @db.ObjectId
+  userId            String?      @db.ObjectId
+  orderId           String?      @db.ObjectId
+  order             orders?      @relation(fields: [orderId], references: [id])
+  checkoutSessionId String?
+  ipAddress         String?
+  currency          String
+  orderValue        Float
+  riskScore         Int
+  riskLevel         RiskLevel
+  triggeredRules    String[]     @default([])
+  decision          RiskDecision
+  createdAt         DateTime     @default(now())
+
+  @@index([userId, createdAt])
+  @@index([ipAddress, createdAt])
+  @@index([decision, createdAt])
+  @@index([checkoutSessionId])
+}
+
+model ai_copilot_query_logs {
+  id                 String   @id @default(auto()) @map("_id") @db.ObjectId
+  queryFingerprint   String
+  providerMode       String
+  latencyMs          Int
+  inputTokens        Int      @default(0)
+  outputTokens       Int      @default(0)
+  matchedProductIds  String[] @default([])
+  grounded           Boolean  @default(true)
+  createdAt          DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([providerMode, createdAt])
 }
 
 model payment_audit_logs {
@@ -350,6 +507,15 @@ model products {
   subCategory           String
   short_description     String
   detailed_description  String
+  highlights            String[]      @default([])
+  whatYouGet            Json?
+  pricingPlans          Json?
+  howItWorks            Json?
+  suitableFor           String[]      @default([])
+  notSuitableFor        String[]      @default([])
+  faqs                  Json?
+  returnPolicy          String?
+  deliveryOptions       String[]      @default([])
   images                images[] // Embedded or related images type/model
   video_url             String?
   tags                  String?
@@ -374,7 +540,43 @@ model products {
   updatedAt             DateTime      @updatedAt
   shopId                String        @db.ObjectId
   Shop                  shops         @relation(fields: [shopId], references: [id])
+  productReviews        productReviews[]
   conversations         conversations[] @relation("ProductConversations")
+
+  @@index([category, subCategory, status, isDeleted, createdAt])
+  @@index([shopId, status, isDeleted, createdAt])
+  @@index([slug, status, isDeleted])
+  @@index([stock, status])
+}
+
+model refresh_sessions {
+  id          String   @id @default(auto()) @map("_id") @db.ObjectId
+  familyId    String   @unique
+  accountId   String
+  accountRole String
+  tokenHash   String
+  expiresAt   DateTime
+  revokedAt   DateTime?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([accountId, accountRole])
+  @@index([expiresAt])
+  @@index([revokedAt])
+}
+
+model password_reset_tokens {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  accountId String
+  accountRole String
+  tokenHash String   @unique
+  expiresAt DateTime
+  consumedAt DateTime?
+  createdAt DateTime @default(now())
+
+  @@index([accountId, accountRole])
+  @@index([expiresAt])
+  @@index([consumedAt])
 }
 
 enum PaymentMethod {
@@ -392,6 +594,10 @@ enum PaymentStatus {
   PENDING_VERIFICATION
   PAID
   FAILED
+  CONFIRMED
+  PACKED
+  SHIPPED
+  DELIVERED
   // Legacy values retained until existing order records and workflows are normalized.
   PENDING
   UNDER_REVIEW
@@ -407,7 +613,7 @@ enum PayoutMethod {
 }
 
 enum PayoutStatus {
-  PENDING
+  REQUESTED
   APPROVED
   PAID
   REJECTED

@@ -1,9 +1,9 @@
 import { Request, NextFunction, Response } from "express";
 import { PrismaClient } from "@prisma/client";
-import { sendEmail } from "../utils/sendEmail";
 import {
   isDemoCredentialValue,
   isDemoPaymentLockEnabled,
+  isPrismaDataConversionError,
   paymentRedis,
   writePaymentAudit,
 } from "../utils/paymentSecurity";
@@ -18,6 +18,8 @@ class ValidationError extends Error {
 }
 import Stripe from "stripe";
 import bcrypt from "bcryptjs";
+import { canTransitionDelivery } from "../utils/orderStateMachine";
+import { recordDomainEvent } from "../../../E-Commerce-BG/src/utils/domainEvents";
 
 const prisma = new PrismaClient();
 
@@ -500,63 +502,86 @@ const createOrdersForPaymentSession = async (params: {
       }
     }
 
-    for (const item of orderItems) {
-      await prisma.products.update({
-        where: { id: item.id },
+    const order = await prisma.$transaction(async (tx) => {
+      for (const item of orderItems) {
+        const quantity = Number(item.quantity);
+        const updated = await tx.products.updateMany({
+          where: { id: item.id, stock: { gte: quantity } },
+          data: { stock: { decrement: quantity } },
+        });
+        if (updated.count !== 1) {
+          throw new ValidationError(
+            `Insufficient stock for ${item.title || item.id}.`
+          );
+        }
+      }
+
+      const createdOrder = await tx.orders.create({
         data: {
-          stock: { decrement: item.quantity },
+          userId,
+          shopId,
+          cart: orderItems,
+          idempotencyKey: `${sessionId}:${shopId}`,
+          totalAmount: orderTotal,
+          coupon: coupon || null,
+          paymentIntentId: paymentIntent.id,
+          paymentSessionId: sessionId,
+          paymentStatus: "Paid",
+          deliveryStatus: "Ordered",
+          shippingAddressId: session.shippingAddressId || null,
         },
       });
-    }
 
-    const order = await prisma.orders.create({
-      data: {
-        userId,
-        shopId,
-        cart: orderItems,
-        totalAmount: orderTotal,
-        coupon: coupon || null,
-        paymentIntentId: paymentIntent.id,
-        paymentSessionId: sessionId,
-        paymentStatus: "Paid",
-        deliveryStatus: "Ordered",
-        shippingAddressId: session.shippingAddressId || null,
-      },
+      // Create ledger entries for the order: ORDER_CREDIT and PLATFORM_FEE
+      const platformFeeAmount = toMoneyAmount(orderTotal * ADMIN_FEE_RATE);
+      const sellerNetAmount = toMoneyAmount(orderTotal * SELLER_EARNING_RATE);
+
+      await tx.seller_ledger_entries.createMany({
+        data: [
+          {
+            shopId,
+            sellerId: (await tx.shops.findUnique({ where: { id: shopId }, select: { sellerId: true } }))?.sellerId || "",
+            orderId: createdOrder.id,
+            entryType: "ORDER_CREDIT",
+            grossAmount: orderTotal,
+            platformFee: 0,
+            netAmount: sellerNetAmount,
+            currency: "BDT",
+            status: "PENDING",
+            description: `Order ${createdOrder.id} - Credit for goods sold`,
+          },
+          {
+            shopId,
+            sellerId: (await tx.shops.findUnique({ where: { id: shopId }, select: { sellerId: true } }))?.sellerId || "",
+            orderId: createdOrder.id,
+            entryType: "PLATFORM_FEE",
+            grossAmount: 0,
+            platformFee: platformFeeAmount,
+            netAmount: -platformFeeAmount,
+            currency: "BDT",
+            status: "PENDING",
+            description: `Order ${createdOrder.id} - Platform fee (10%)`,
+          },
+        ],
+      });
+
+      await recordDomainEvent(tx, {
+        eventType: "order.created",
+        aggregateType: "order",
+        aggregateId: createdOrder.id,
+        payload: {
+          orderId: createdOrder.id,
+          userId,
+          shopId,
+          paymentSessionId: sessionId,
+          totalAmount: orderTotal,
+        },
+      });
+      return createdOrder;
     });
 
     orders.push(order);
   }
-
-  const totalAmount =
-    session.totalAmount ??
-    cart.reduce((total, item) => total + item.quantity * item.sale_price, 0);
-  const orderRedirectLink = `${
-    process.env.FRONTEND_URL || "https://eshop.com"
-  }/order/${sessionId}`;
-
-  await sendEmail(
-    user.email,
-    "🛍 Your Eshop Order Confirmation",
-    "order-confirmation",
-    {
-      name: user.name,
-      cart,
-      totalAmount: coupon?.discountAmount
-        ? totalAmount - coupon.discountAmount
-        : totalAmount,
-      trackingUrl: orderRedirectLink,
-    }
-  );
-
-  await prisma.notifications.create({
-    data: {
-      title: "📦 Platform Order Alert",
-      message: `A new order was placed by ${user.name}.`,
-      creatorId: userId,
-      receiverId: "admin",
-      redirect_link: orderRedirectLink,
-    },
-  });
 
   await redisClient.del(`payment-session:${sessionId}`);
 
@@ -609,9 +634,17 @@ export const createOrder = async (req: Request, res: Response, next: NextFunctio
       return res.status(200).json({ received: true });
     }
 
-    const paymentConfig = await (prisma as any).site_config.findFirst({
-      select: { paymentDemoLock: true },
-    });
+    let paymentConfig: { paymentDemoLock: boolean } | null = null;
+    try {
+      paymentConfig = await prisma.site_config.findFirst({
+        select: { paymentDemoLock: true },
+      });
+    } catch (error) {
+      if (!isPrismaDataConversionError(error)) throw error;
+      console.warn(
+        "Unable to decode legacy payment config; keeping demo payment locked."
+      );
+    }
     if (isDemoPaymentLockEnabled(paymentConfig?.paymentDemoLock !== false)) {
       await writePaymentAudit({
         userId,
@@ -1152,6 +1185,9 @@ export const updateSellerOrderDeliveryStatus = async ( req: any, res: Response, 
       },
       select: {
         id: true,
+        deliveryStatus: true,
+        paymentStatus: true,
+        userId: true,
       },
     });
 
@@ -1161,32 +1197,98 @@ export const updateSellerOrderDeliveryStatus = async ( req: any, res: Response, 
         message: "Order not found.",
       });
     }
+    if (!canTransitionDelivery(existingOrder.deliveryStatus, deliveryStatus)) {
+      return res.status(409).json({
+        success: false,
+        code: "INVALID_ORDER_STATE_TRANSITION",
+        message: `Cannot transition order from ${existingOrder.deliveryStatus} to ${deliveryStatus}.`,
+      });
+    }
 
-    const order = await prisma.orders.update({
-      where: {
-        id: existingOrder.id,
-      },
-      data: {
-        deliveryStatus,
-      },
-      include: {
-        user: {
-          select: {
-            id: true,
-            name: true,
-            email: true,
-            avatar: true,
+    const order = await prisma.$transaction(async (tx) => {
+      const updatedOrder = await tx.orders.update({
+        where: { id: existingOrder.id },
+        data: { deliveryStatus },
+        include: {
+          user: {
+            select: {
+              id: true,
+              name: true,
+              email: true,
+              avatar: true,
+            },
+          },
+          shop: {
+            select: {
+              id: true,
+              name: true,
+              address: true,
+              category: true,
+            },
           },
         },
-        shop: {
-          select: {
-            id: true,
-            name: true,
-            address: true,
-            category: true,
-          },
+      });
+      await recordDomainEvent(tx, {
+        eventType: "order.status_changed",
+        aggregateType: "order",
+        aggregateId: updatedOrder.id,
+        payload: {
+          orderId: updatedOrder.id,
+          userId: existingOrder.userId,
+          fromStatus: existingOrder.deliveryStatus,
+          toStatus: deliveryStatus,
+          actorId: seller.id,
+          actorRole: "seller",
+          statusKind: "delivery",
         },
-      },
+      });
+
+      // Handle ledger entry status transitions based on delivery status
+      if (deliveryStatus === "Delivered") {
+        // Promote PENDING ledger entries to AVAILABLE for this order
+        await tx.seller_ledger_entries.updateMany({
+          where: {
+            orderId: updatedOrder.id,
+            status: "PENDING",
+          },
+          data: {
+            status: "AVAILABLE",
+            description: { set: `Order ${updatedOrder.id} - Delivered, funds now available for payout` },
+          },
+        });
+      } else if (deliveryStatus === "Cancelled" || deliveryStatus === "Refunded") {
+        // Create REVERSED entries to offset the original ORDER_CREDIT
+        const existingEntries = await tx.seller_ledger_entries.findMany({
+          where: { orderId: updatedOrder.id },
+        });
+
+        for (const entry of existingEntries) {
+          if (entry.entryType === "ORDER_CREDIT" && entry.status !== "REVERSED") {
+            // Create a REVERSED entry to cancel out the credit
+            await tx.seller_ledger_entries.create({
+              data: {
+                shopId: entry.shopId,
+                sellerId: entry.sellerId,
+                orderId: entry.orderId,
+                entryType: "REFUND_DEBIT",
+                grossAmount: 0,
+                platformFee: 0,
+                netAmount: -entry.netAmount,
+                currency: entry.currency,
+                status: "REVERSED",
+                description: `Order ${updatedOrder.id} - Refund/reversal for ${deliveryStatus.toLowerCase()}`,
+              },
+            });
+            // Mark original as REVERSED
+            await tx.seller_ledger_entries.update({
+              where: { id: entry.id },
+              data: { status: "REVERSED" },
+            });
+          }
+        }
+      }
+
+      return updatedOrder;
     });
 
     const shippingAddress = await getOrderShippingAddress(order);

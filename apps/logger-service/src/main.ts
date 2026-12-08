@@ -6,9 +6,15 @@
 import "./config/env";
 import express from 'express';
 import * as path from 'path';
+import {
+  requestIdMiddleware,
+  requestTimeoutMiddleware,
+} from "../../E-Commerce-BG/src/utils/requestId";
 
 const app = express();
 
+app.use(requestIdMiddleware);
+app.use(requestTimeoutMiddleware());
 app.use('/assets', express.static(path.join(__dirname, 'assets')));
 
 app.get('/', (req, res) => {
@@ -17,6 +23,9 @@ app.get('/', (req, res) => {
 
 app.get('/api', (req, res) => {
   res.send({ message: 'Welcome to logger-service!' });
+});
+app.get('/health', (_req, res) => {
+  res.status(200).json({ status: 'ok', service: 'logger-service', ready: true });
 });
 
 const port = process.env.PORT || 8585;

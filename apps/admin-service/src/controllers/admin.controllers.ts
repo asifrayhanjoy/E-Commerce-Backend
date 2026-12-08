@@ -103,8 +103,8 @@ type RawProductRecord = {
   custom_specifications?: Record<string, unknown> | null;
   custom_properties?: Record<string, unknown> | null;
   status?: string;
-  createdAt?: Date | string;
-  updatedAt?: Date | string;
+  createdAt?: Date | string | null;
+  updatedAt?: Date | string | null;
   shop?: { name?: string | null } | null;
   Shop?: { name?: string | null } | null;
 };
@@ -127,8 +127,8 @@ type RawSellerRecord = {
   email?: string | null;
   phone_number?: string | null;
   country?: string | null;
-  createdAt?: Date | string;
-  updatedAt?: Date | string;
+  createdAt?: Date | string | null;
+  updatedAt?: Date | string | null;
   shop?: {
     id?: string;
     _id?: string | { $oid?: string; toString?: () => string };
@@ -138,8 +138,8 @@ type RawSellerRecord = {
     category?: string | null;
     ratings?: number | null;
     avatar?: Array<{ url?: string } | string>;
-    createdAt?: Date | string;
-    updatedAt?: Date | string;
+    createdAt?: Date | string | null;
+    updatedAt?: Date | string | null;
   } | null;
   avatar?: Array<{ url?: string } | string>;
 };
@@ -263,7 +263,7 @@ const getAdminOrderDisplayId = (order: RawOrderRecord) =>
 const getAdminOrderTitleId = (order: RawOrderRecord) =>
   `#${getRawOrderId(order).slice(-6).toLowerCase()}`;
 
-const formatAdminDate = (value?: Date | string) => {
+const formatAdminDate = (value?: Date | string | null) => {
   const date = value ? new Date(value) : null;
 
   if (!date || Number.isNaN(date.getTime())) {

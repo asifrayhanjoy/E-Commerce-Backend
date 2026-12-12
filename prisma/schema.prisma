@@ -24,6 +24,7 @@ model users {
   orders      orders[]
   conversations conversations[] @relation("BuyerConversations")
   chatMessages  messages[]      @relation("UserChatMessages")
+  cartRecoveryEvents cart_recovery_events[]
 
   @@index([createdAt])
 }
@@ -115,6 +116,7 @@ model shops {
   sellers       sellers       @relation(fields: [sellerId], references: [id])
   products      products[]
   orders        orders[]
+  pricingRecommendations pricing_recommendations[]
   createdAt     DateTime?     @default(now())
   updatedAt     DateTime?     @updatedAt
 }
@@ -391,6 +393,7 @@ model orders {
 
   idempotencyKey    String?  @unique
   riskAssessments   risk_assessments[]
+  cartRecoveryEvents cart_recovery_events[]
 
   @@index([userId, createdAt])
   @@index([shopId, createdAt])
@@ -493,6 +496,102 @@ model processed_webhook_events {
   @@index([gateway])
 }
 
+model pricing_recommendations {
+  id                String                @id @default(auto()) @map("_id") @db.ObjectId
+  productId         String                @db.ObjectId
+  product           products              @relation(fields: [productId], references: [id])
+  shopId            String                @db.ObjectId
+  shop              shops                 @relation(fields: [shopId], references: [id])
+  currentPrice      Float
+  recommendedPrice  Float
+  minMarginFloor    Float
+  reasonCode        PricingReasonCode
+  projectedRevenueDelta Float
+  status            PricingRecommendationStatus @default(PENDING)
+  createdAt         DateTime              @default(now())
+  updatedAt         DateTime              @updatedAt
+
+  @@index([shopId, status])
+  @@index([productId])
+  @@index([status])
+}
+
+model cart_recovery_events {
+  id                String                @id @default(auto()) @map("_id") @db.ObjectId
+  userId            String?               @db.ObjectId
+  user              users?                @relation(fields: [userId], references: [id])
+  sessionKey        String
+  cartValue         Float
+  couponCode        String?
+  discountPercent   Float?
+  status            CartRecoveryStatus    @default(TRIGGERED)
+  recoveredOrderId  String?               @db.ObjectId
+  recoveredOrder    orders?               @relation(fields: [recoveredOrderId], references: [id])
+  createdAt         DateTime              @default(now())
+  updatedAt         DateTime              @updatedAt
+
+  @@index([userId, status])
+  @@index([sessionKey])
+  @@index([status])
+  @@index([createdAt])
+}
+
+model product_search_indexes {
+  id              String   @id @default(auto()) @map("_id") @db.ObjectId
+  productId       String   @unique @db.ObjectId
+  product         products @relation(fields: [productId], references: [id])
+  semanticKeywords String[] @default([])
+  intentTags      String[] @default([])
+  embeddingVector Float[]  @default([])
+  embeddingDim    Int      @default(384)
+  lastEnrichedAt  DateTime @default(now())
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@index([intentTags])
+}
+
+model search_telemetry_logs {
+  id              String   @id @default(auto()) @map("_id") @db.ObjectId
+  query           String
+  normalizedQuery String
+  intentTags      String[] @default([])
+  resultsCount    Int
+  zeroResults     Boolean  @default(false)
+  searchMode      String   @default("lexical") // "lexical" | "semantic" | "hybrid"
+  userId          String?  @db.ObjectId
+  sessionKey      String?
+  ipAddress       String?
+  userAgent       String?
+  latencyMs       Int
+  clickedProductId String? @db.ObjectId
+  createdAt       DateTime @default(now())
+
+  @@index([normalizedQuery])
+  @@index([zeroResults, createdAt])
+  @@index([searchMode, createdAt])
+  @@index([createdAt])
+  @@index([userId, createdAt])
+}
+
+enum PricingReasonCode {
+  LOW_STOCK_SURGE
+  SLOW_MOVING_CLEARANCE
+  HIGH_CART_DROP
+}
+
+enum PricingRecommendationStatus {
+  PENDING
+  APPLIED
+  DISMISSED
+}
+
+enum CartRecoveryStatus {
+  TRIGGERED
+  RECOVERED
+  EXPIRED
+}
+
 enum productStatus {
   Active
   Pending
@@ -542,6 +641,8 @@ model products {
   Shop                  shops         @relation(fields: [shopId], references: [id])
   productReviews        productReviews[]
   conversations         conversations[] @relation("ProductConversations")
+  pricingRecommendations pricing_recommendations[]
+  searchIndex           product_search_indexes?
 
   @@index([category, subCategory, status, isDeleted, createdAt])
   @@index([shopId, status, isDeleted, createdAt])

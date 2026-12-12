@@ -3,6 +3,98 @@ import { createHash } from "node:crypto";
 
 const prisma = new PrismaClient();
 
+// Configuration constants for semantic search
+const EMBEDDING_DIM = 384;
+const SEMANTIC_SIMILARITY_THRESHOLD = 0.3;
+
+/**
+ * Deterministic local embedding function (must match semantic-search-service.ts)
+ */
+function generateDeterministicEmbedding(text: string): Float32Array {
+  const embedding = new Float32Array(EMBEDDING_DIM);
+
+  let hash = 0;
+  for (let i = 0; i < text.length; i++) {
+    hash = ((hash << 5) - hash) + text.charCodeAt(i);
+    hash |= 0;
+  }
+
+  for (let dim = 0; dim < EMBEDDING_DIM; dim++) {
+    let seedHash = hash;
+    seedHash = ((seedHash << 5) - seedHash) + dim;
+    seedHash |= 0;
+
+    embedding[dim] = Math.sin(seedHash * 0.000001) * 0.5 + Math.cos(seedHash * 0.000002) * 0.5;
+  }
+
+  // Normalize to unit vector
+  let magnitude = 0;
+  for (let i = 0; i < EMBEDDING_DIM; i++) {
+    magnitude += embedding[i] * embedding[i];
+  }
+  magnitude = Math.sqrt(magnitude);
+
+  if (magnitude > 0) {
+    for (let i = 0; i < EMBEDDING_DIM; i++) {
+      embedding[i] /= magnitude;
+    }
+  }
+
+  return embedding;
+}
+
+/**
+ * Compute cosine similarity between two vectors
+ */
+function cosineSimilarity(vecA: Float32Array, vecB: Float32Array): number {
+  let dotProduct = 0;
+  let normA = 0;
+  let normB = 0;
+
+  for (let i = 0; i < vecA.length; i++) {
+    dotProduct += vecA[i] * vecB[i];
+    normA += vecA[i] * vecA[i];
+    normB += vecB[i] * vecB[i];
+  }
+
+  normA = Math.sqrt(normA);
+  normB = Math.sqrt(normB);
+
+  if (normA === 0 || normB === 0) return 0;
+
+  return dotProduct / (normA * normB);
+}
+
+/**
+ * Extract intent tags from query text (must match semantic-search-service.ts)
+ */
+function extractIntentTags(text: string): string[] {
+  const intentPatterns: Record<string, RegExp[]> = {
+    'buy': [/buy|purchase|order|get|acquire|shop/i],
+    'compare': [/compare|vs|versus|difference|better|best|top/i],
+    'gift': [/gift|present|birthday|anniversary|holiday/i],
+    'cheap': [/cheap|budget|affordable|low.price|inexpensive|discount|sale/i],
+    'premium': [/premium|luxury|high.end|quality|best|professional/i],
+    'review': [/review|rating|feedback|opinion|testimonial/i],
+    'specs': [/spec|specification|feature|detail|parameter|technical/i],
+    'shipping': [/ship|deliver|delivery|shipping|fast|express/i],
+    'size': [/size|fit|dimension|measure|large|small|medium|xl|xs/i],
+    'color': [/color|colour|black|white|red|blue|green|yellow|pink|grey|gray/i],
+  };
+
+  const tags: string[] = [];
+  for (const [tag, patterns] of Object.entries(intentPatterns)) {
+    for (const pattern of patterns) {
+      if (pattern.test(text)) {
+        tags.push(tag);
+        break;
+      }
+    }
+  }
+
+  return tags;
+}
+
 export type CopilotIntent = {
   keywords: string[];
   budget?: number;
@@ -312,11 +404,163 @@ const normalizeProduct = (product: ProductRecord) => {
   };
 };
 
-export const runCopilotQuery = async (query: string) => {
-  const startedAt = Date.now();
-  const { intent, providerMode, inputTokens, outputTokens } =
-    await resolveIntent(query);
+/**
+ * Search products using semantic search API first, fallback to keyword search
+ */
+async function searchProductsSemanticFirst(
+  query: string,
+  intent: CopilotIntent,
+  providerMode: string,
+  inputTokens: number,
+  outputTokens: number,
+  startedAt: number
+) {
+  // Try semantic search via recommendation service
+  try {
+    const searchParams = new URLSearchParams();
+    searchParams.set('q', query);
+    searchParams.set('limit', '20');
 
+    // Apply intent filters
+    if (intent.budget !== undefined) {
+      searchParams.set('maxPrice', String(intent.budget));
+    }
+    if (intent.minRating !== undefined) {
+      // Note: minRating filtering will be applied post-search since API doesn't support it yet
+    }
+    if (intent.inStock === false) {
+      // We only search active products, out-of-stock would need different handling
+    }
+
+    // Call the semantic search endpoint through the API gateway
+    const baseUrl = process.env.RECOMMENDATION_SERVICE_URL || 'http://localhost:8686';
+    const response = await fetch(`${baseUrl}/api/v1/search/semantic?${searchParams.toString()}`, {
+      method: 'GET',
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(3000),
+    });
+
+    if (response.ok) {
+      const data = await response.json() as {
+        products: any[];
+        total: number;
+        searchMode: 'hybrid' | 'semantic' | 'lexical';
+        latencyMs: number;
+      };
+
+      if (data.products && data.products.length > 0) {
+        // Apply minRating filter post-search if needed
+        let filteredProducts = data.products;
+        if (intent.minRating !== undefined) {
+          filteredProducts = filteredProducts.filter(
+            (p) => (p.ratings || 0) >= intent.minRating!
+          );
+        }
+
+        // Apply sort
+        if (intent.sortBy === 'rating') {
+          filteredProducts.sort((a, b) => (b.ratings || 0) - (a.ratings || 0));
+        } else if (intent.sortBy === 'price') {
+          filteredProducts.sort((a, b) => {
+            const priceA = a.sale_price > 0 ? a.sale_price : a.regular_price;
+            const priceB = b.sale_price > 0 ? b.sale_price : b.regular_price;
+            return priceA - priceB;
+          });
+        }
+
+        const topProducts = filteredProducts.slice(0, 6);
+        const latencyMs = Date.now() - startedAt;
+        const matchedProductIds = topProducts.map((p: any) => p.id);
+        const groundedHit = matchedProductIds.length > 0;
+        const queryFingerprint = createHash("sha256")
+          .update(query.trim().toLowerCase())
+          .digest("hex");
+
+        // Log telemetry
+        try {
+          await (prisma as any).ai_copilot_query_logs.create({
+            data: {
+              queryFingerprint,
+              providerMode: `${providerMode}_semantic`,
+              latencyMs,
+              inputTokens,
+              outputTokens,
+              matchedProductIds,
+              grounded: groundedHit,
+            },
+          });
+        } catch (error) {
+          console.error("Copilot query telemetry could not be persisted.", {
+            errorName: error instanceof Error ? error.name : "UnknownError",
+          });
+        }
+
+        // Build answer
+        let answer: string;
+        if (topProducts.length > 0) {
+          const policyDetails = topProducts
+            .map((item: any) => item.returnPolicy)
+            .find((policy: any) => typeof policy === "string" && policy.trim());
+          answer = /\b(return|refund|exchange|warranty|policy)\b/i.test(query) && policyDetails
+            ? `I found ${topProducts.length} matching in-stock item${topProducts.length === 1 ? "" : "s"}. Product policy: ${policyDetails}`
+            : `I found ${topProducts.length} matching product${topProducts.length === 1 ? "" : "s"} using semantic search.`;
+        } else {
+          answer = "I couldn't find matching products in the live catalog. Try a different keyword or budget.";
+        }
+
+        const products = topProducts.map((product: any) => ({
+          id: product.id,
+          title: product.title,
+          slug: product.slug,
+          category: product.category,
+          subCategory: product.subCategory,
+          price: product.sale_price > 0 ? product.sale_price : product.regular_price,
+          regularPrice: product.regular_price,
+          stock: product.stock || 0,
+          inStock: (product.stock || 0) > 0,
+          rating: product.ratings || 0,
+          reviewCount: 0,
+          imageUrl: product.images?.[0]?.url || null,
+          shopName: product.Shop?.name || 'Unknown Shop',
+          highlights: [],
+          suitableFor: [],
+          returnPolicy: product.returnPolicy || null,
+        }));
+
+        return {
+          answer,
+          products,
+          filters: intent,
+          telemetry: {
+            latencyMs,
+            providerMode: `${providerMode}_semantic`,
+            inputTokens,
+            outputTokens,
+            groundedHit,
+            searchMode: data.searchMode,
+          },
+        };
+      }
+    }
+  } catch (error) {
+    console.warn("Semantic search failed, falling back to keyword search:", error);
+  }
+
+  // Fallback to original keyword-based search
+  return searchProductsKeywordFallback(query, intent, providerMode, inputTokens, outputTokens, startedAt);
+}
+
+/**
+ * Original keyword-based search as fallback
+ */
+async function searchProductsKeywordFallback(
+  query: string,
+  intent: CopilotIntent,
+  providerMode: string,
+  inputTokens: number,
+  outputTokens: number,
+  startedAt: number
+) {
   const catalog = await prisma.products.findMany({
     where: {
       status: "Active",
@@ -448,7 +692,7 @@ export const runCopilotQuery = async (query: string) => {
     await (prisma as any).ai_copilot_query_logs.create({
       data: {
         queryFingerprint,
-        providerMode,
+        providerMode: `${providerMode}_lexical`,
         latencyMs,
         inputTokens,
         outputTokens,
@@ -513,10 +757,19 @@ export const runCopilotQuery = async (query: string) => {
     filters: intent,
     telemetry: {
       latencyMs,
-      providerMode,
+      providerMode: `${providerMode}_lexical`,
       inputTokens,
       outputTokens,
       groundedHit,
     },
   };
+}
+
+export const runCopilotQuery = async (query: string) => {
+  const startedAt = Date.now();
+  const { intent, providerMode, inputTokens, outputTokens } =
+    await resolveIntent(query);
+
+  // Use semantic search first, fallback to keyword search
+  return searchProductsSemanticFirst(query, intent, providerMode, inputTokens, outputTokens, startedAt);
 };

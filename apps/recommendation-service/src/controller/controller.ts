@@ -6,6 +6,7 @@ import {
 } from "../services/fetch-active";
 import { recommendProducts } from "../services/recommendation-service";
 import { runCopilotQuery } from "../services/copilot";
+import { agentService } from "../services/agent.service";
 
 const prisma = new PrismaClient();
 const RECOMMENDATION_CACHE_HOURS = 3;
@@ -105,6 +106,8 @@ export const postAiCopilot = async (
   next: NextFunction
 ) => {
   const query = typeof req.body?.query === "string" ? req.body.query.trim() : "";
+  const userId = req.user?.id;
+
   if (!query || query.length > 1000) {
     return res.status(400).json({
       success: false,
@@ -113,9 +116,21 @@ export const postAiCopilot = async (
   }
 
   try {
-    const result = await runCopilotQuery(query);
-    return res.status(200).json({ success: true, ...result });
+    // Try the new Agentic AI Engine
+    const result = await agentService.executeToolSequence(query, { userId });
+
+    return res.status(200).json({
+      success: true,
+      ...result,
+      agentic: true
+    });
   } catch (error) {
-    return next(error);
+    console.error("Agentic AI Engine failed, falling back to basic copilot:", error);
+    try {
+      const result = await runCopilotQuery(query);
+      return res.status(200).json({ success: true, ...result, agentic: false });
+    } catch (fallbackError) {
+      return next(fallbackError);
+    }
   }
 };

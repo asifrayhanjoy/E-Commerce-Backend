@@ -15,6 +15,7 @@ import {
   markCartRecoveryRecoveredController,
   getAdminTelemetryController,
   getUserCartRecoveryEventsController,
+  getExecutiveCommandCenterTelemetry,
   // Semantic Search controllers
   semanticSearchController,
   enrichProductIndexController,
@@ -55,6 +56,9 @@ router.get("/growth/cart-recovery/events", isAuthenticated, getUserCartRecoveryE
 
 // Admin routes
 router.get("/growth/admin/telemetry", isAuthenticated, isAdmin, getAdminTelemetryController);
+
+// Executive Command Center - CEO Dashboard
+router.get("/executive/command-center", isAuthenticated, isAdmin, getExecutiveCommandCenterTelemetry);
 
 // Semantic Search routes
 // Public search endpoint

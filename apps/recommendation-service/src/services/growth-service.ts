@@ -12,6 +12,14 @@ const LOW_STOCK_THRESHOLD = 10; // Consider low stock when <= 10
 const SLOW_MOVING_DAYS = 30; // Days without sales to consider slow moving
 const HIGH_CART_DROP_THRESHOLD = 0.7; // 70% cart abandonment rate
 
+export interface StockoutPrediction {
+  productId: string;
+  currentStock: number;
+  avgDailySales: number;
+  daysUntilStockout: number;
+  priority: "CRITICAL" | "WARNING" | "HEALTHY";
+}
+
 interface PricingAnalysisResult {
   productId: string;
   shopId: string;
@@ -500,4 +508,56 @@ export async function getUserCartRecoveryEvents(userId: string): Promise<any[]> 
     where: { userId },
     orderBy: { createdAt: "desc" },
   });
+}
+
+/**
+ * Predict stockout for a product based on sales velocity
+ */
+export async function predictStockout(
+  productId: string
+): Promise<StockoutPrediction | null> {
+  const product = await prisma.products.findUnique({
+    where: { id: productId },
+    select: { stock: true },
+  });
+
+  if (!product) return null;
+
+  // Calculate sales velocity over last 30 days
+  const thirtyDaysAgo = new Date();
+  thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
+
+  const recentOrders = await prisma.orders.findMany({
+    where: {
+      createdAt: { gte: thirtyDaysAgo },
+    },
+    select: { cart: true, paymentStatus: true },
+  });
+
+  let totalSold = 0;
+  for (const order of recentOrders) {
+    if (order.paymentStatus !== "PAID" && order.paymentStatus !== "CONFIRMED") continue;
+    try {
+      const cart = order.cart as any[];
+      if (Array.isArray(cart)) {
+        const item = cart.find((i) => i.productId === productId);
+        if (item) totalSold += item.quantity;
+      }
+    } catch {}
+  }
+
+  const avgDailySales = totalSold / 30;
+  const daysUntilStockout = avgDailySales > 0 ? Math.floor(product.stock / avgDailySales) : 999;
+
+  let priority: StockoutPrediction["priority"] = "HEALTHY";
+  if (daysUntilStockout <= 7) priority = "CRITICAL";
+  else if (daysUntilStockout <= 14) priority = "WARNING";
+
+  return {
+    productId,
+    currentStock: product.stock,
+    avgDailySales,
+    daysUntilStockout,
+    priority,
+  };
 }
